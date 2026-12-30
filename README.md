@@ -55,6 +55,18 @@ Build the original-handler applications once (skip this if the earlier
 python3 tools/local-desktop.py build local-original ../win31-build
 ```
 
+The build prints overall component progress (1/26, 2/26, etc.). Cargo dependencies
+are cached in one shared target directory; each original component is linked
+separately. If you interrupted a previous build, do not delete its directory:
+
+```sh
+python3 tools/local-desktop.py build local-original ../win31-build --resume
+```
+
+This verifies and reuses completed binaries. Older builds can be adopted when
+their copied executable matches its original build output; only resume a
+trusted build from the same source checkout.
+
 At a **local text console**, start a real Xorg desktop:
 
 ```sh

@@ -4,6 +4,7 @@
 Requires the developer's authorized external source tree. Nothing is downloaded.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 REPO=Path(__file__).resolve().parents[1]
 # key, prepare suffix, source relative to the supplied win31 tree, feature,
-# private object, native binaries. Separate builds prevent original symbol clashes.
+# private object, native binaries. Each final link remains independent.
 COMPONENTS=[
  ("chooser","chooser","core/shell/progman","original-chooser","chooser-local.o",["chooser-native","chooser-proof"]),
  ("group","progman-group","core/shell/progman","original-progman-group","progman-group-local.o",["progman-group"]),
@@ -52,30 +54,132 @@ def outside(path,source):
 def execute(args,env=None,plan=False):
     print(json.dumps(args,ensure_ascii=False),flush=True)
     if not plan:subprocess.run(args,cwd=REPO,env=env,check=True)
-def build(source,out,only,plan):
+def file_hash(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def build_fingerprint(source):
+    """Do not reuse a completed build after changing its source inputs."""
+    h=hashlib.sha256()
+    for root, paths in [
+        (REPO, [REPO/"Cargo.toml", REPO/"Cargo.lock", *sorted((REPO/"src").rglob("*.rs")),
+                *sorted((REPO/"tools").glob("prepare-*.py"))]),
+        (source, sorted(p for p in source.rglob("*") if p.is_file())),
+    ]:
+        for p in paths:
+            h.update(p.relative_to(root).as_posix().encode("utf8"))
+            h.update(b"\0")
+            h.update(bytes.fromhex(file_hash(p)))
+    return h.hexdigest()
+
+def executable_hash(path):
+    if not path.is_file() or not os.access(path,os.X_OK):return None
+    with path.open("rb") as f: header=f.read(20)
+    # Native x86-64 ELF only, not an incomplete copy or data file.
+    if len(header)<20 or header[:6]!=b"\x7fELF\x02\x01" or header[18:20]!=b"\x3e\x00":
+        return None
+    return file_hash(path)
+
+def atomic_write_state(path,state):
+    fd,tmp=tempfile.mkstemp(prefix=".build-state-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w",encoding="utf8") as f:
+            json.dump(state,f,indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def atomic_copy(src,dest):
+    fd,tmp=tempfile.mkstemp(prefix=".native-",dir=dest.parent)
+    os.close(fd)
+    try:
+        shutil.copy2(src,tmp)
+        if executable_hash(Path(tmp)) is None:
+            raise ValueError(f"invalid native executable: {src}")
+        os.replace(tmp,dest)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def component_hashes(out,bins):
+    values={b:executable_hash(out/"bin"/b) for b in bins}
+    return values if all(values.values()) else None
+
+def legacy_matches(out,key,bins,hashes):
+    # Explicit --resume permits adoption of copies made by the previous
+    # builder. Compare with the exact older target outputs first. Older
+    # builds did not record an input fingerprint; only adopt on the initial
+    # migration, not after subsequent source changes.
+    return hashes and all(
+        executable_hash(out/key/"target"/"release"/b)==hashes[b] for b in bins
+    )
+
+def build(source,out,only,plan,resume=False):
     if not plan and (sys.platform!="linux" or platform.machine() not in ("x86_64","amd64")):
         raise ValueError("this integrated build is verified for native x86-64 Linux")
-    if not plan:
-        out.mkdir(parents=True,exist_ok=False)
-        (out/"bin").mkdir()
-    for key,prepare,relative,feature,obj,bins in COMPONENTS:
-        if only and key not in only:continue
-        src=(source/relative).resolve(); private=out/key
+    selected=[c for c in COMPONENTS if not only or c[0] in only]
+    if plan:
+        return build_components(source,out,selected,plan=True)
+    import fcntl
+    existed=out.exists()
+    if existed and not resume:
+        raise ValueError("build directory already exists; use --resume to continue without deleting files")
+    out.mkdir(parents=True,exist_ok=resume)
+    (out/"bin").mkdir(exist_ok=True)
+    (out/"objects").mkdir(exist_ok=True)
+    # One writer per output tree. flock releases automatically on Ctrl+C.
+    with (out/".build.lock").open("a") as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise ValueError("another build is already running") from None
+        state_path=out/"build-state.json"
+        fingerprint=build_fingerprint(source)
+        if state_path.is_file():
+            state=json.loads(state_path.read_text(encoding="utf8"))
+            if state.get("schema")!=1 or not isinstance(state.get("completed"),dict):
+                raise ValueError("invalid build-state.json; use a new output directory")
+        else:
+            state={"schema":1,"legacy_fingerprint":fingerprint if existed and resume else None,"completed":{}}
+            atomic_write_state(state_path,state)
+        return build_components(source,out,selected,False,state,fingerprint,state_path)
+
+def build_components(source,out,selected,plan=False,state=None,fingerprint=None,state_path=None):
+    env=dict(os.environ,CARGO_TARGET_DIR=str(out/"cargo-target"))
+    env.pop("RUSTFLAGS",None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS",None)
+    # rustc flags after -- apply to the final binary target, not its
+    # dependencies. Cargo reuses x11rb/rustix/etc across independent links.
+    for i,(key,prepare,relative,feature,obj,bins) in enumerate(selected,1):
+        src=(source/relative).resolve()
         if not src.is_dir():raise ValueError(f"missing local source directory {src}")
+        if not plan:
+            hashes=component_hashes(out,bins)
+            record=state["completed"].get(key)
+            if hashes and record=={"fingerprint":fingerprint,"bins":hashes}:
+                print(f"[{i}/{len(selected)}] {key}: already built",flush=True);continue
+            if not record and state.get("legacy_fingerprint")==fingerprint and legacy_matches(out,key,bins,hashes):
+                print(f"[{i}/{len(selected)}] {key}: reused previous build (verified copy)",flush=True)
+                state["completed"][key]={"fingerprint":fingerprint,"bins":hashes}
+                atomic_write_state(state_path,state);continue
+        print(f"[{i}/{len(selected)}] {key}: building",flush=True)
+        private=out/"objects"/key/"prepared" if plan else Path(tempfile.mkdtemp(prefix=key+"-",dir=out/"objects"))/"prepared"
         if prepare:
             execute([sys.executable,str(REPO/"tools"/f"prepare-{prepare}.py"),str(src),str(private)],plan=plan)
-        env=dict(os.environ,CARGO_TARGET_DIR=str(private/"target"))
-        env.pop("RUSTFLAGS",None)
-        env.pop("CARGO_ENCODED_RUSTFLAGS",None)
-        if obj:
-            env["CARGO_ENCODED_RUSTFLAGS"]="\x1f".join(["-C",f"link-arg={private/obj}"])
-        cmd=["cargo","build","--locked","--release","--no-default-features","--features",("x11" if feature=="x11" else f"x11,{feature}")]
-        for b in bins:cmd.extend(["--bin",b])
-        execute(cmd,env,plan)
         for b in bins:
-            target=private/"target"/"release"/b
-            if plan:print("private binary:", target)
-            else:shutil.copy2(target,out/"bin"/b)
+            cmd=["cargo","rustc","--locked","--release","--no-default-features","--features",
+                 ("x11" if feature=="x11" else f"x11,{feature}"),"--bin",b]
+            if obj:cmd.extend(["--","-C",f"link-arg={private/obj}"])
+            execute(cmd,env,plan)
+            target=out/"cargo-target"/"release"/b
+            if plan:print("private binary:",target)
+            else:atomic_copy(target,out/"bin"/b)
+        if not plan:
+            state["completed"][key]={"fingerprint":fingerprint,"bins":component_hashes(out,bins)}
+            atomic_write_state(state_path,state)
+            print(f"[{i}/{len(selected)}] {key}: complete",flush=True)
+    if not plan:print(f"BUILD_COMPLETE components={len(selected)}",flush=True)
+
 def write_new(path,data):
     with path.open("x",encoding="utf8",newline="\n") as f:f.write(data)
 def session(source,out,bindir):
@@ -149,13 +253,14 @@ def session(source,out,bindir):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sp=ap.add_subparsers(dest="mode",required=True)
     bp=sp.add_parser("build");bp.add_argument("source",type=Path);bp.add_argument("private",type=Path)
-    bp.add_argument("--only",action="append",choices=[i[0] for i in COMPONENTS]);bp.add_argument("--plan",action="store_true")
+    bp.add_argument("--only",action="append",choices=[i[0] for i in COMPONENTS]);bp.add_argument("--plan",action="store_true");bp.add_argument("--resume",action="store_true",help="reuse completed components and continue an interrupted build")
     ep=sp.add_parser("session");ep.add_argument("source",type=Path);ep.add_argument("private",type=Path);ep.add_argument("bin_dir",type=Path)
     a=ap.parse_args();src=a.source.resolve()
     if not (src/"core/shell/progman/PROGMAN.H").is_file():ap.error("not a local win31 source root")
     try:
         out=outside(a.private,src)
-        if a.mode=="build":build(src,out,a.only,a.plan)
+        if a.mode=="build":build(src,out,a.only,a.plan,a.resume)
         else:session(src,out,a.bin_dir)
+    except KeyboardInterrupt:ap.exit(130,"Build interrupted. Run again with --resume to continue.\n")
     except (ValueError,OSError,subprocess.CalledProcessError) as e:ap.exit(1,str(e)+"\n")
 if __name__=="__main__":main()

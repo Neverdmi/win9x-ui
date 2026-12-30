@@ -44,7 +44,7 @@ def main():
             d = None
             try:
                 wait_for(lambda titles: len([s for s in titles if s.startswith("Program Manager -")]) == 4)
-                assert (t / "session/shortcuts.tsv").read_text().count("\n") == 2
+                assert (t / "session/shortcuts.tsv").read_text().count("\n") == 4
                 x = C.CDLL("libX11.so.6")
                 xt = C.CDLL("libXtst.so.6")
                 x.XOpenDisplay.argtypes = [C.c_char_p]
@@ -56,12 +56,14 @@ def main():
                 xt.XTestFakeKeyEvent.argtypes = [C.c_void_p,C.c_uint,C.c_int,C.c_ulong]
                 d = x.XOpenDisplay(None)
                 assert d
-                def hotkey(key):
-                    superkey = x.XKeysymToKeycode(d, 0xffeb)
+                def hotkey(key, modifiers=(0xffeb,)):
+                    mods = [x.XKeysymToKeycode(d, sym) for sym in modifiers]
                     code = x.XKeysymToKeycode(d, key)
-                    assert superkey and code
-                    for k,down in ((superkey,1),(code,1),(code,0),(superkey,0)):
-                        xt.XTestFakeKeyEvent(d,k,down,0)
+                    assert code and all(mods)
+                    for k in mods + [code]:
+                        xt.XTestFakeKeyEvent(d,k,1,0)
+                    for k in [code] + list(reversed(mods)):
+                        xt.XTestFakeKeyEvent(d,k,0,0)
                     x.XSync(d,0)
                 hotkey(0xff0d)
                 titles = wait_for(lambda ts:any("Terminal" in s for s in ts))
@@ -69,6 +71,12 @@ def main():
                 hotkey(ord("s"))
                 titles = wait_for(lambda ts:any("Settings" in s for s in ts))
                 print("WINUI_HOTKEY_SETTINGS_PASS", titles)
+                hotkey(ord("e"))
+                titles = wait_for(lambda ts:any("File Manager" in s for s in ts))
+                print("WINUI_HOTKEY_FILES_PASS", titles)
+                hotkey(0xff1b, (0xffe3, 0xffe1))
+                titles = wait_for(lambda ts:any("Task List" in s for s in ts))
+                print("WINUI_HOTKEY_TASKS_PASS", titles)
             finally:
                 if d:
                     x.XCloseDisplay(d)

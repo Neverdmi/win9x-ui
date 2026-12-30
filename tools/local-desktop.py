@@ -248,7 +248,7 @@ def session(source,out,bindir,export_existing=False):
     clock=source/"apps/clock";np=source/"apps/notepad";printing=source/"core/shell/printman"
     clip=source/"apps/clipbrd";calc=source/"apps/calc";driver=source/"drivers/display/4plane/rc_med"
     items=[
-        ("File Manager",wfile/"WINFILE.ICO",[b("winfile-native"),str(wfile),str(out/"files")]),
+        ("File Manager",wfile/"WINFILE.ICO",[b("winfile-native"),str(wfile)]),
         ("Task Manager",pm/"PROGMAN.ICO",[b("taskman-native"),str(task/"TASKMAN.H"),str(task/"messages/usa/TASKMAN.RC")]),
         ("Control Panel",source/"core/shell/cpl/CPL.ICO",[b("control-panel"),str(source),"--x11",b("control-keyboard")]),
         ("Clock",clock/"CLOCK.ICO",[b("accessory-clock"),str(clock/"CLOCKDAT.ASM"),str(clock/"messages/usa/CLOCK.RC")]),

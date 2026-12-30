@@ -163,6 +163,21 @@ impl State {
         }
         out
     }
+    /// Pointer motion may switch an already-open menu, but never executes a command.
+    pub fn hover(&mut self, x: i16, y: i16) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        if let Some(i) = self.bars().iter().position(|r| r.area.contains(x, y)) {
+            if self.path.first() != Some(&i)
+                && matches!(self.menu.entries.get(i), Some(Entry::Popup { .. }))
+            {
+                self.path = vec![i];
+                return true;
+            }
+        }
+        false
+    }
     pub fn click(&mut self, x: i16, y: i16) -> Action {
         if let Some(i) = self.bars().iter().position(|r| r.area.contains(x, y)) {
             if self.path == [i] {

@@ -637,7 +637,7 @@ impl Settings {
                     }
                 };
                 self.rows.push(format!(
-                    "Launchers: Terminal {}, Settings {}",
+                    "Terminal {}, Settings {}",
                     launcher("terminal"),
                     launcher("settings")
                 ));

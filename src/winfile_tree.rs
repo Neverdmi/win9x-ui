@@ -219,13 +219,6 @@ impl Tree {
             )
         })
     }
-    pub fn select(&mut self, i: usize) -> R<()> {
-        if self.nodes.get(i).is_none() {
-            return Err("tree selection outside model".into());
-        }
-        self.selected = i;
-        Ok(())
-    }
 }
 
 pub fn proof() -> R<()> {

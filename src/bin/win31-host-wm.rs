@@ -106,15 +106,27 @@ impl Host {
         if self.clients.contains(&w) {
             return Ok(());
         }
-        if !tolerate(
-            self.conn
-                .change_window_attributes(
-                    w,
-                    &ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW),
-                )?
-                .check(),
-        )? {
-            return Ok(());
+        match self
+            .conn
+            .grab_button(
+                false,
+                w,
+                EventMask::BUTTON_PRESS,
+                GrabMode::SYNC,
+                GrabMode::ASYNC,
+                0u32,
+                0u32,
+                ButtonIndex::ANY,
+                ModMask::ANY,
+            )?
+            .check()
+        {
+            Ok(()) => {}
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Access => {
+                eprintln!("client {w}: click-to-focus grab conflicts with app grab");
+            }
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Window => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
         if !tolerate(
             self.conn
@@ -151,6 +163,11 @@ impl Host {
         if let Some(i) = self.clients.iter().position(|v| *v == w) {
             self.clients.remove(i);
             if withdraw {
+                tolerate(
+                    self.conn
+                        .ungrab_button(ButtonIndex::ANY, w, ModMask::ANY)?
+                        .check(),
+                )?;
                 tolerate(self.conn.delete_property(w, self.wm_state)?.check())?;
             }
             if self.active == Some(w) {
@@ -193,7 +210,20 @@ impl Host {
                             .check(),
                     )?;
                 }
-                Event::EnterNotify(e) if e.mode == NotifyMode::NORMAL => self.focus(e.event)?,
+                Event::ButtonPress(e) if self.clients.contains(&e.event) => {
+                    let result = self
+                        .conn
+                        .configure_window(
+                            e.event,
+                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                        )?
+                        .check();
+                    let focus = tolerate(result).and_then(|_| self.focus(e.event));
+                    self.conn
+                        .allow_events(Allow::REPLAY_POINTER, e.time)?
+                        .check()?;
+                    focus?;
+                }
                 Event::UnmapNotify(e) if e.event == self.root => self.remove(e.window, true)?,
                 Event::DestroyNotify(e) if e.event == self.root => self.remove(e.window, false)?,
                 Event::ClientMessage(e) if e.type_ == self.active_window && e.format == 32 => {

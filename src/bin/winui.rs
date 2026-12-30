@@ -218,6 +218,13 @@ fn shortcuts(layout: &Layout) -> io::Result<String> {
     let terminal = layout.bin_dir.join("terminal-native");
     let settings = layout.bin_dir.join("control-panel");
     let rc = layout.source.join("apps/terminal/messages/usa/DYNACOMM.RC");
+    let files = layout.bin_dir.join("winfile-native");
+    let file_resources = layout.source.join("core/shell/winfile");
+    let tasks = layout.bin_dir.join("taskman-native");
+    let task_header = layout.source.join("core/shell/taskman/TASKMAN.H");
+    let task_rc = layout
+        .source
+        .join("core/shell/taskman/messages/usa/TASKMAN.RC");
     let field = |p: &Path| -> io::Result<String> {
         let value = p
             .to_str()
@@ -228,10 +235,15 @@ fn shortcuts(layout: &Layout) -> io::Result<String> {
         Ok(value.to_owned())
     };
     Ok(format!(
-        "terminal\t{}\t{}\nsettings\t{}\t--settings\n",
+        "terminal\t{}\t{}\nsettings\t{}\t--settings\nfiles\t{}\t{}\ntasks\t{}\t{}\t{}\n",
         field(&terminal)?,
         field(&rc)?,
-        field(&settings)?
+        field(&settings)?,
+        field(&files)?,
+        field(&file_resources)?,
+        field(&tasks)?,
+        field(&task_header)?,
+        field(&task_rc)?
     ))
 }
 
@@ -357,7 +369,9 @@ mod tests {
                 || map.contains("terminal\t/bin/terminal-native")
         );
         assert!(map.contains("apps/terminal/messages/usa/DYNACOMM.RC"));
-        assert!(map.ends_with("\t--settings\n"));
+        assert!(map.contains("\t--settings\n"));
+        assert!(map.contains("core/shell/winfile\n"));
+        assert!(map.ends_with("core/shell/taskman/messages/usa/TASKMAN.RC\n"));
     }
     #[test]
     fn startx_uses_explicit_absolute_client_and_disables_tcp() {

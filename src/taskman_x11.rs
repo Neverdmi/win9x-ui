@@ -26,6 +26,7 @@ struct Atoms {
     protocols: Atom,
     delete: Atom,
     wm_check: Atom,
+    wm_state: Atom,
     state: Atom,
     above: Atom,
 }
@@ -40,6 +41,7 @@ fn atoms(c: &RustConnection) -> Res<Atoms> {
         protocols: a(b"WM_PROTOCOLS")?,
         delete: a(b"WM_DELETE_WINDOW")?,
         wm_check: a(b"_NET_SUPPORTING_WM_CHECK")?,
+        wm_state: a(b"WM_STATE")?,
         state: a(b"_NET_WM_STATE")?,
         above: a(b"_NET_WM_STATE_ABOVE")?,
     })
@@ -106,7 +108,9 @@ fn collect(c: &RustConnection, root: u32, a: &Atoms, dialog: u32) -> Res<Vec<Win
             handle: i as u16 + 4,
             xid,
             title: text(c, xid, a),
-            visible: attrs.map_state == MapState::VIEWABLE,
+            // Minimized managed clients are real tasks, unlike unmapped helper windows.
+            visible: attrs.map_state == MapState::VIEWABLE
+                || values(c, xid, a.wm_state, a.wm_state).first() == Some(&3),
             valid: true,
             owner,
             disabled: false,
@@ -256,7 +260,10 @@ fn refresh(c: &RustConnection) {
 fn emit(c: &RustConnection, root: u32, a: &Atoms, allow_close: bool) -> Res<()> {
     let (actions, windows, screen) =
         abi::with(|h| (std::mem::take(&mut h.actions), h.windows.clone(), h.screen));
-    let managed = !values(c, root, a.wm_check, AtomEnum::WINDOW.into()).is_empty();
+    let wm_check = !values(c, root, a.wm_check, AtomEnum::WINDOW.into()).is_empty();
+    // The native WinUI WM publishes its managed client list and handles
+    // _NET_ACTIVE_WINDOW even though it has no full EWMH check window yet.
+    let managed_clients = values(c, root, a.clients, AtomEnum::WINDOW.into());
     for action in actions {
         println!("original taskman action: {action:?}");
         let lookup = |h| {
@@ -268,7 +275,7 @@ fn emit(c: &RustConnection, root: u32, a: &Atoms, allow_close: bool) -> Res<()> 
         match action {
             Action::Focus(h) => {
                 if let Some(xid) = lookup(h) {
-                    if managed {
+                    if wm_check || managed_clients.contains(&xid) {
                         let event = ClientMessageEvent::new(32, xid, a.active, [2, 0, 0, 0, 0]);
                         c.send_event(
                             false,
@@ -309,7 +316,16 @@ fn emit(c: &RustConnection, root: u32, a: &Atoms, allow_close: bool) -> Res<()> 
             Action::Cascade | Action::Tile { .. } => {
                 let eligible: Vec<_> = windows
                     .iter()
-                    .filter(|w| w.valid && w.visible && w.owner == 0 && !w.title.is_empty())
+                    .filter(|w| {
+                        w.valid
+                            && w.visible
+                            && w.owner == 0
+                            && !w.title.is_empty()
+                            && c.get_window_attributes(w.xid)
+                                .ok()
+                                .and_then(|r| r.reply().ok())
+                                .is_some_and(|attrs| attrs.map_state == MapState::VIEWABLE)
+                    })
                     .collect();
                 let n = eligible.len() as i32;
                 if n == 0 {
@@ -427,12 +443,9 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
         0,
         WindowClass::INPUT_OUTPUT,
         0,
-        &CreateWindowAux::new().background_pixel(gray).event_mask(
-            EventMask::EXPOSURE
-                | EventMask::BUTTON_PRESS
-                | EventMask::KEY_PRESS
-                | EventMask::FOCUS_CHANGE,
-        ),
+        &CreateWindowAux::new()
+            .background_pixel(gray)
+            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
     )?
     .check()?;
     c.change_property8(
@@ -526,7 +539,6 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
     }
     let mut offset = 0usize;
     let mut last: Option<(usize, u32)> = None;
-    let mut gained = false;
     let list = dialog
         .controls
         .iter()
@@ -596,10 +608,10 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
                     draw(&p, &dialog, offset)?;
                 }
             }
-            Event::FocusIn(e) if e.event == w => gained = true,
-            Event::FocusOut(e) if e.event == w && gained => {
-                abi::dispatch(abi::WM_ACTIVATEAPP, 0, 0)
-            }
+            // The native Task Manager remains available while interacting with
+            // another application. Original Switch/Cancel/Tiling commands
+            // still dismiss it, but shell focus changes never synthesize
+            // the Win16 transient-dialog WM_ACTIVATEAPP cancellation.
             Event::ClientMessage(e)
                 if e.window == w
                     && e.type_ == atoms.protocols

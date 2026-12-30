@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory() as folder:
         for _ in range(40):
             if (tmp/'config/winui/keybindings.conf').exists(): break
             time.sleep(.1)
-        assert (tmp/'config/winui/keybindings.conf').read_text().splitlines() == ['close=Ctrl+F9','cycle=Alt+Tab','maximize=Super+Up','minimize=Super+Down','terminal=Super+Return','settings=Super+s']
+        assert (tmp/'config/winui/keybindings.conf').read_text().splitlines() == ['close=Ctrl+F9','cycle=Alt+Tab','maximize=Super+Up','minimize=Super+Down','terminal=Super+Return','settings=Super+s','files=Super+e','tasks=Ctrl+Shift+Escape']
         click(450,16) # System
         click(470,330) # close
         assert p.wait(timeout=4)==0

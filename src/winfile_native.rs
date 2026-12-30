@@ -21,6 +21,9 @@ use winfile_tree::Tree;
 #[path = "winfile_details.rs"]
 mod winfile_details;
 use winfile_details::ViewIds;
+#[path = "winfile_fs.rs"]
+mod winfile_fs;
+use winfile_fs::{Object, Operation, Plan};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panes {
     Both,
@@ -217,7 +220,7 @@ struct List {
 impl List {
     fn load(path: PathBuf, ids: Ids, view_ids: ViewIds, filter: CString) -> R<Self> {
         let mut l = Self {
-            path: path.canonicalize()?,
+            path: winfile_fs::directory(&path)?,
             entries: vec![],
             paths: vec![],
             ordered: vec![],
@@ -241,15 +244,19 @@ impl List {
             entries.push(dta(b"..", 0, UNIX_EPOCH, self.ids.dir | self.ids.parent)?);
             paths.push(p.to_path_buf());
         }
-        for e in fs::read_dir(&self.path)? {
-            if entries.len() == MAX_ENTRIES {
+        for (scanned, e) in fs::read_dir(&self.path)?.enumerate() {
+            if scanned >= MAX_ENTRIES || entries.len() == MAX_ENTRIES {
                 truncated = true;
                 break;
             }
-            let e = e?;
+            let Ok(e) = e else { continue };
             let n = name_bytes(&e.file_name());
-            let mt = fs::symlink_metadata(e.path())?;
-            let dir = mt.file_type().is_dir();
+            let Ok(mt) = fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            let dir = mt.file_type().is_dir()
+                || (mt.file_type().is_symlink()
+                    && fs::metadata(e.path()).is_ok_and(|m| m.is_dir()));
             if !dir && !matches_filename(&n, &self.filter) {
                 continue;
             }
@@ -291,7 +298,7 @@ impl List {
     }
     fn open_path(&mut self, path: PathBuf) -> R<()> {
         let old = self.path.clone();
-        self.path = path;
+        self.path = winfile_fs::directory(&path)?;
         if let Err(e) = self.reload() {
             self.path = old;
             return Err(e);
@@ -306,6 +313,19 @@ impl List {
             }
         }
         Ok(())
+    }
+    fn selected_entry(&self) -> Option<(&Path, &Dta)> {
+        let i = usize::from(*self.ordered.get(self.selected?)?);
+        Some((&self.paths[i], &self.entries[i]))
+    }
+    fn selected_object(&self) -> R<Object> {
+        let (p, d) = self
+            .selected_entry()
+            .ok_or("select a file or directory first")?;
+        if d.attrib & self.ids.parent != 0 {
+            return Err("parent row is not a file operation target".into());
+        }
+        Object::capture(p.to_path_buf())
     }
     fn item(&self, i: usize) -> &Dta {
         &self.entries[self.ordered[i] as usize]
@@ -555,7 +575,14 @@ impl Ui {
         let show = s.chars().take(max_px as usize / 6).collect::<String>();
         self.text(x, y, &show, pixel)
     }
-    fn draw(&self, menu: &State, list: &List, tree: &Tree, panes: Panes) -> R<()> {
+    fn draw(
+        &self,
+        menu: &State,
+        list: &List,
+        tree: &Tree,
+        panes: Panes,
+        controls: &Controls,
+    ) -> R<()> {
         self.fill(
             Rect {
                 x: 0,
@@ -566,7 +593,7 @@ impl Ui {
             self.bg,
         )?;
         let start = BAR_H as i16 + 20;
-        self.text(8, start - 6, &list.path.to_string_lossy(), self.ink)?;
+        self.draw_pathbar(list, controls)?;
         self.fill(
             Rect {
                 x: 4,
@@ -671,16 +698,23 @@ impl Ui {
             }
         }
         let footer = format!(
-            "{} objects{} | filter: {} | read-only",
+            "{} objects{} | filter: {} | {}",
             list.ordered.len(),
             if list.truncated || tree.limited {
                 " (limited)"
             } else {
                 ""
             },
-            list.filter.to_string_lossy()
+            list.filter.to_string_lossy(),
+            controls.status
         );
-        self.text(8, self.height.saturating_sub(6) as i16, &footer, self.ink)?;
+        self.clipped_text(
+            8,
+            self.height.saturating_sub(6) as i16,
+            &footer,
+            self.ink,
+            self.width.saturating_sub(16),
+        )?;
         self.fill(
             Rect {
                 x: 0,
@@ -716,6 +750,7 @@ impl Ui {
                 }
             }
         }
+        self.draw_overlay(controls)?;
         self.c.flush()?;
         Ok(())
     }
@@ -723,13 +758,549 @@ impl Ui {
 fn keysyms(ui: &Ui, key: u8) -> R<Vec<u32>> {
     Ok(ui.c.get_keyboard_mapping(key, 1)?.reply()?.keysyms)
 }
+
+#[derive(Default)]
+struct Controls {
+    path: Option<Editor>,
+    modal: Option<Modal>,
+    status: String,
+}
+struct Editor {
+    text: String,
+    cursor: usize,
+    all: bool,
+}
+impl Editor {
+    fn new(text: String) -> Self {
+        let cursor = text.chars().count();
+        Self {
+            text,
+            cursor,
+            all: true,
+        }
+    }
+    fn key(&mut self, k: u32, ctrl: bool) {
+        let mut chars = self.text.chars().collect::<Vec<_>>();
+        let n = chars.len();
+        if ctrl && matches!(k, 0x61 | 0x41) {
+            self.all = true;
+            self.cursor = n;
+            return;
+        }
+        match k {
+            0xff50 => {
+                self.cursor = 0;
+                self.all = false;
+            }
+            0xff57 => {
+                self.cursor = n;
+                self.all = false;
+            }
+            0xff51 => {
+                self.cursor = self.cursor.saturating_sub(1);
+                self.all = false;
+            }
+            0xff53 => {
+                self.cursor = (self.cursor + 1).min(n);
+                self.all = false;
+            }
+            0xff08 | 0xffff => {
+                if self.all {
+                    chars.clear();
+                    self.cursor = 0;
+                } else if k == 0xff08 && self.cursor > 0 {
+                    self.cursor -= 1;
+                    chars.remove(self.cursor);
+                } else if k == 0xffff && self.cursor < n {
+                    chars.remove(self.cursor);
+                }
+                self.all = false;
+            }
+            _ if !ctrl => {
+                let code = if k & 0xff000000 == 0x01000000 {
+                    k & 0x00ffffff
+                } else {
+                    k
+                };
+                if let Some(c) = char::from_u32(code)
+                    .filter(|c| !c.is_control() && (code < 0x100 || k & 0xff000000 == 0x01000000))
+                {
+                    if self.all {
+                        chars.clear();
+                        self.cursor = 0;
+                    }
+                    if chars.len() < 4096 {
+                        chars.insert(self.cursor, c);
+                        self.cursor += 1;
+                    }
+                    self.all = false;
+                }
+            }
+            _ => {}
+        }
+        self.text = chars.into_iter().collect();
+    }
+}
+enum Prompt {
+    Mkdir,
+    Transfer(Operation, Object),
+}
+enum Modal {
+    Input {
+        title: String,
+        prompt: Prompt,
+        editor: Editor,
+    },
+    Confirm(Plan),
+    Preview {
+        title: String,
+        lines: Vec<String>,
+        offset: usize,
+    },
+}
+impl Controls {
+    fn ok(&mut self, s: impl Into<String>) {
+        self.status = s.into();
+        println!("WINFILE_STATUS {}", self.status);
+    }
+    fn error(&mut self, e: impl std::fmt::Display) {
+        self.status = format!("Error: {e}");
+        eprintln!("WINFILE_ERROR {e}");
+    }
+}
+fn inner(r: Rect) -> Rect {
+    Rect {
+        x: r.x + 1,
+        y: r.y + 1,
+        w: r.w.saturating_sub(2),
+        h: r.h.saturating_sub(2),
+    }
+}
+impl Ui {
+    fn box_fill(&self, r: Rect, fill: u32) -> R<()> {
+        self.fill(r, self.ink)?;
+        self.fill(inner(r), fill)
+    }
+    fn button(&self, r: Rect, title: &str) -> R<()> {
+        self.box_fill(r, self.bg)?;
+        self.text(
+            r.x + ((r.w as i16 - title.len() as i16 * 6) / 2).max(2),
+            r.y + r.h as i16 / 2 + 4,
+            title,
+            self.ink,
+        )
+    }
+    fn path_rects(&self) -> [Rect; 4] {
+        let w = self.width;
+        let field = w.saturating_sub(127);
+        [
+            Rect {
+                x: 4,
+                y: BAR_H as i16 + 2,
+                w: field,
+                h: 17,
+            },
+            Rect {
+                x: w as i16 - 118,
+                y: BAR_H as i16 + 2,
+                w: 34,
+                h: 17,
+            },
+            Rect {
+                x: w as i16 - 81,
+                y: BAR_H as i16 + 2,
+                w: 36,
+                h: 17,
+            },
+            Rect {
+                x: w as i16 - 42,
+                y: BAR_H as i16 + 2,
+                w: 38,
+                h: 17,
+            },
+        ]
+    }
+    fn draw_editor(&self, r: Rect, ed: &Editor) -> R<()> {
+        self.box_fill(r, self.white)?;
+        let avail = (r.w.saturating_sub(8) / 6) as usize;
+        let start = ed.cursor.saturating_sub(avail.saturating_sub(1));
+        let text = ed.text.chars().skip(start).take(avail).collect::<String>();
+        let x = r.x + 4;
+        let y = r.y + 12;
+        if ed.all {
+            self.fill(
+                Rect {
+                    x,
+                    y: r.y + 2,
+                    w: (text.chars().count() * 6) as u16,
+                    h: r.h.saturating_sub(4),
+                },
+                self.selected,
+            )?;
+            self.text(x, y, &text, self.white)?;
+        } else {
+            self.text(x, y, &text, self.ink)?;
+            self.fill(
+                Rect {
+                    x: x + 6 * ed.cursor.saturating_sub(start) as i16,
+                    y: r.y + 3,
+                    w: 1,
+                    h: r.h.saturating_sub(6),
+                },
+                self.ink,
+            )?;
+        }
+        Ok(())
+    }
+    fn draw_pathbar(&self, list: &List, controls: &Controls) -> R<()> {
+        let [path, up, root, home] = self.path_rects();
+        if let Some(ed) = &controls.path {
+            self.draw_editor(path, ed)?;
+        } else {
+            self.box_fill(path, self.white)?;
+            self.clipped_text(
+                path.x + 4,
+                path.y + 12,
+                &list.path.to_string_lossy(),
+                self.ink,
+                path.w.saturating_sub(8),
+            )?;
+        }
+        self.button(up, "Up")?;
+        self.button(root, "Root")?;
+        self.button(home, "Home")
+    }
+    fn modal_rect(&self, preview: bool) -> Rect {
+        let w = self.width.saturating_sub(20).min(550);
+        let h = if preview {
+            self.height.saturating_sub(36).max(100)
+        } else {
+            174.min(self.height.saturating_sub(20))
+        };
+        Rect {
+            x: ((self.width - w) / 2) as i16,
+            y: ((self.height - h) / 2) as i16,
+            w,
+            h,
+        }
+    }
+    fn modal_buttons(&self, r: Rect) -> (Rect, Rect) {
+        (
+            Rect {
+                x: r.x + r.w as i16 - 156,
+                y: r.y + r.h as i16 - 30,
+                w: 70,
+                h: 22,
+            },
+            Rect {
+                x: r.x + r.w as i16 - 80,
+                y: r.y + r.h as i16 - 30,
+                w: 70,
+                h: 22,
+            },
+        )
+    }
+    fn draw_overlay(&self, c: &Controls) -> R<()> {
+        let Some(m) = &c.modal else { return Ok(()) };
+        let preview = matches!(m, Modal::Preview { .. });
+        let r = self.modal_rect(preview);
+        self.box_fill(r, self.bg)?;
+        self.fill(
+            Rect {
+                x: r.x + 2,
+                y: r.y + 2,
+                w: r.w.saturating_sub(4),
+                h: 19,
+            },
+            self.selected,
+        )?;
+        let title = match m {
+            Modal::Input { title, .. } | Modal::Preview { title, .. } => title.as_str(),
+            Modal::Confirm(_) => "Confirm File Operation",
+        };
+        self.clipped_text(r.x + 6, r.y + 15, title, self.white, r.w.saturating_sub(12))?;
+        let (ok, cancel) = self.modal_buttons(r);
+        match m {
+            Modal::Input { prompt, editor, .. } => {
+                let message = match prompt {
+                    Prompt::Mkdir => "Create directory:".to_string(),
+                    Prompt::Transfer(op, o) => format!("{op:?}: {}", o.path.display()),
+                };
+                for (i, line) in wrap_text(&message, (r.w.saturating_sub(20) / 6) as usize)
+                    .into_iter()
+                    .take(3)
+                    .enumerate()
+                {
+                    self.text(r.x + 10, r.y + 36 + 14 * i as i16, &line, self.ink)?;
+                }
+                self.draw_editor(
+                    Rect {
+                        x: r.x + 10,
+                        y: r.y + 85,
+                        w: r.w.saturating_sub(20),
+                        h: 24,
+                    },
+                    editor,
+                )?;
+                self.button(ok, "OK")?;
+                self.button(cancel, "Cancel")?;
+            }
+            Modal::Confirm(plan) => {
+                for (i, line) in wrap_text(&plan.summary(), (r.w.saturating_sub(20) / 6) as usize)
+                    .into_iter()
+                    .take(7)
+                    .enumerate()
+                {
+                    self.text(r.x + 10, r.y + 36 + 14 * i as i16, &line, self.ink)?;
+                }
+                self.button(ok, "Yes")?;
+                self.button(cancel, "Cancel")?;
+            }
+            Modal::Preview { lines, offset, .. } => {
+                let area = Rect {
+                    x: r.x + 8,
+                    y: r.y + 26,
+                    w: r.w.saturating_sub(16),
+                    h: r.h.saturating_sub(64),
+                };
+                self.box_fill(area, self.white)?;
+                let rows = (area.h.saturating_sub(6) / 14) as usize;
+                for (i, line) in lines.iter().skip(*offset).take(rows).enumerate() {
+                    self.clipped_text(
+                        area.x + 4,
+                        area.y + 13 + i as i16 * 14,
+                        line,
+                        self.ink,
+                        area.w.saturating_sub(8),
+                    )?;
+                }
+                self.button(cancel, "Close")?;
+            }
+        }
+        Ok(())
+    }
+}
+fn wrap_text(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let chars = s.chars().collect::<Vec<_>>();
+    chars.chunks(width).map(|x| x.iter().collect()).collect()
+}
+fn navigate(list: &mut List, tree: &mut Tree, c: &mut Controls, p: PathBuf) {
+    match list.open_path(p) {
+        Ok(()) => {
+            if let Err(e) = tree.sync(&list.path) {
+                c.error(e);
+            } else {
+                c.status.clear();
+            }
+        }
+        Err(e) => c.error(e),
+    }
+    c.path = None;
+}
+fn navigate_input(list: &mut List, tree: &mut Tree, c: &mut Controls, text: &str) {
+    match winfile_fs::input_path(&list.path, text) {
+        Ok(p) => navigate(list, tree, c, p),
+        Err(e) => c.error(e),
+    }
+}
+fn open_selection(list: &mut List, tree: &mut Tree, c: &mut Controls, properties: bool) {
+    if let Some((path, data)) = list.selected_entry() {
+        let p = path.to_path_buf();
+        let dir = data.attrib & list.ids.dir != 0;
+        if dir && !properties {
+            navigate(list, tree, c, p);
+        } else {
+            let result = if properties {
+                fs::symlink_metadata(&p)
+                    .map(|m| {
+                        vec![
+                            format!("Path: {}", p.display()),
+                            format!("Size: {} bytes", m.len()),
+                            format!("Directory: {}", m.is_dir()),
+                            format!("Symbolic link: {}", m.file_type().is_symlink()),
+                            format!("Read only: {}", m.permissions().readonly()),
+                        ]
+                    })
+                    .map_err(Into::into)
+            } else {
+                winfile_fs::preview(&p)
+            };
+            match result {
+                Ok(lines) => {
+                    println!("WINFILE_PREVIEW {}", p.display());
+                    c.modal = Some(Modal::Preview {
+                        title: p
+                            .file_name()
+                            .unwrap_or(p.as_os_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                        lines,
+                        offset: 0,
+                    });
+                }
+                Err(e) => c.error(e),
+            }
+        }
+    } else {
+        c.error("select a file or directory first");
+    }
+}
+fn begin_operation(list: &List, c: &mut Controls, op: Operation) {
+    match list.selected_object() {
+        Ok(o) => {
+            if op == Operation::Delete {
+                c.modal = Some(Modal::Confirm(Plan::delete(o)));
+                return;
+            }
+            let (title, initial) = match op {
+                Operation::Copy => ("Copy File(s)", String::new()),
+                Operation::Move => ("Move File(s)", String::new()),
+                Operation::Rename => (
+                    "Rename File",
+                    o.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                _ => unreachable!(),
+            };
+            c.modal = Some(Modal::Input {
+                title: title.into(),
+                prompt: Prompt::Transfer(op, o),
+                editor: Editor::new(initial),
+            });
+        }
+        Err(e) => c.error(e),
+    }
+}
+fn begin_mkdir(c: &mut Controls) {
+    c.modal = Some(Modal::Input {
+        title: "Create Directory".into(),
+        prompt: Prompt::Mkdir,
+        editor: Editor::new(String::new()),
+    });
+}
+fn after_change(list: &mut List, tree: &mut Tree, c: &mut Controls, msg: String) {
+    println!("WINFILE_FS_OK {msg}");
+    if let Err(e) = list.reload() {
+        c.error(e);
+        return;
+    }
+    match Tree::new(&list.path) {
+        Ok(t) => *tree = t,
+        Err(e) => {
+            c.error(e);
+            return;
+        }
+    }
+    c.ok(msg);
+}
+fn execute_plan(list: &mut List, tree: &mut Tree, c: &mut Controls, plan: Plan, confirmed: bool) {
+    match plan.execute(confirmed) {
+        Ok(msg) => after_change(list, tree, c, msg),
+        Err(e) => c.error(e),
+    }
+}
+fn apply_modal(list: &mut List, tree: &mut Tree, c: &mut Controls, m: Modal) {
+    match m {
+        Modal::Input { prompt, editor, .. } => match prompt {
+            Prompt::Mkdir => match winfile_fs::mkdir(&list.path, &editor.text) {
+                Ok(p) => after_change(list, tree, c, format!("Created {}", p.display())),
+                Err(e) => c.error(e),
+            },
+            Prompt::Transfer(op, src) => match Plan::destination(op, src, &list.path, &editor.text)
+            {
+                Ok(plan) if plan.needs_confirmation() => c.modal = Some(Modal::Confirm(plan)),
+                Ok(plan) => execute_plan(list, tree, c, plan, false),
+                Err(e) => c.error(e),
+            },
+        },
+        Modal::Confirm(plan) => execute_plan(list, tree, c, plan, true),
+        Modal::Preview { .. } => {}
+    }
+}
+fn handle_modal_key(list: &mut List, tree: &mut Tree, c: &mut Controls, k: u32, ctrl: bool) {
+    let Some(mut m) = c.modal.take() else {
+        return;
+    };
+    if k == 0xff1b {
+        c.status = "Cancelled".into();
+        return;
+    }
+    match &mut m {
+        Modal::Input { editor, .. } if k != 0xff0d => {
+            editor.key(k, ctrl);
+            c.modal = Some(m);
+        }
+        Modal::Input { .. } => apply_modal(list, tree, c, m),
+        Modal::Confirm(_) if matches!(k, 0x79 | 0x59) => apply_modal(list, tree, c, m),
+        Modal::Confirm(_) if matches!(k, 0xff0d | 0x6e | 0x4e) => c.status = "Cancelled".into(),
+        Modal::Confirm(_) => c.modal = Some(m),
+        Modal::Preview { offset, lines, .. } => {
+            if k == 0xff0d {
+                return;
+            }
+            match k {
+                0xff52 => *offset = offset.saturating_sub(1),
+                0xff54 => *offset = (*offset + 1).min(lines.len().saturating_sub(1)),
+                0xff55 => *offset = offset.saturating_sub(20),
+                0xff56 => *offset = (*offset + 20).min(lines.len().saturating_sub(1)),
+                _ => {}
+            }
+            c.modal = Some(m);
+        }
+    }
+}
+fn handle_modal_click(
+    ui: &Ui,
+    list: &mut List,
+    tree: &mut Tree,
+    c: &mut Controls,
+    e: &ButtonPressEvent,
+) {
+    let Some(mut m) = c.modal.take() else {
+        return;
+    };
+    let r = ui.modal_rect(matches!(m, Modal::Preview { .. }));
+    let (ok, cancel) = ui.modal_buttons(r);
+    if e.detail == 1 && cancel.contains(e.event_x, e.event_y) {
+        c.status = "Cancelled".into();
+        return;
+    }
+    if e.detail == 1 && ok.contains(e.event_x, e.event_y) && !matches!(m, Modal::Preview { .. }) {
+        apply_modal(list, tree, c, m);
+        return;
+    }
+    if let Modal::Preview { offset, lines, .. } = &mut m {
+        if e.detail == 4 {
+            *offset = offset.saturating_sub(3);
+        } else if e.detail == 5 {
+            *offset = (*offset + 3).min(lines.len().saturating_sub(1));
+        }
+    }
+    c.modal = Some(m);
+}
+fn actual_key(ui: &Ui, e: &KeyPressEvent) -> R<u32> {
+    let k = keysyms(ui, e.detail)?;
+    let i = usize::from(e.state.contains(KeyButMask::SHIFT));
+    Ok(*k
+        .get(i)
+        .filter(|&&x| x != 0)
+        .or_else(|| k.first())
+        .unwrap_or(&0))
+}
+
 fn gui(source: &Path, mut list: List, smoke: bool) -> R<()> {
     let mut menu = State::new(original_menu(source)?);
     let wm = Defines::read(source.join("WINFILE.H"))?;
     let mut ui = Ui::new()?;
     let mut tree = Tree::new(&list.path)?;
     let mut panes = Panes::Both;
-    ui.draw(&menu, &list, &tree, panes)?;
+    let mut controls = Controls::default();
+    println!("WINFILE_OPEN {}", list.path.display());
+    ui.draw(&menu, &list, &tree, panes, &controls)?;
     if smoke {
         let g = ui.c.get_geometry(ui.w)?.reply()?;
         if g.width != ui.width || g.height != ui.height {
@@ -743,23 +1314,27 @@ fn gui(source: &Path, mut list: List, smoke: bool) -> R<()> {
         ui.c.destroy_window(ui.w)?.check()?;
         return Ok(());
     }
-    let mut last_click: Option<(usize, u32)> = None;
+    let mut last_click: Option<(PathBuf, u32)> = None;
     loop {
         match ui.c.wait_for_event()? {
-            Event::Expose(e) if e.count == 0 => ui.draw(&menu, &list, &tree, panes)?,
+            Event::Expose(e) if e.count == 0 => {}
             Event::ConfigureNotify(e) if e.window == ui.w => {
                 ui.width = e.width;
                 ui.height = e.height;
-                ui.draw(&menu, &list, &tree, panes)?;
             }
             Event::ClientMessage(e)
                 if e.type_ == ui.wm_protocols && e.data.as_data32()[0] == ui.wm_delete =>
             {
                 break
             }
+            Event::DestroyNotify(e) if e.window == ui.w => break,
+            Event::ButtonPress(e) if controls.modal.is_some() => {
+                handle_modal_click(&ui, &mut list, &mut tree, &mut controls, &e);
+                last_click = None;
+            }
             Event::ButtonPress(e) => {
                 let tree_area = panes != Panes::Directory
-                    && (panes == Panes::Tree || e.event_x < (ui.tree_width(panes) as i16 + 4));
+                    && (panes == Panes::Tree || e.event_x < ui.tree_width(panes) as i16 + 4);
                 if e.detail == 4 || e.detail == 5 {
                     let (offset, count) = if tree_area {
                         (&mut tree.offset, tree.visible.len())
@@ -767,131 +1342,274 @@ fn gui(source: &Path, mut list: List, smoke: bool) -> R<()> {
                         (&mut list.offset, list.ordered.len())
                     };
                     if e.detail == 4 {
-                        *offset = offset.saturating_sub(3);
+                        *offset = offset.saturating_sub(3)
                     } else {
-                        *offset = (*offset + 3).min(count.saturating_sub(ui.visible_lines()));
+                        *offset = (*offset + 3).min(count.saturating_sub(ui.visible_lines()))
                     }
+                    last_click = None;
                 } else if e.detail == 1 {
-                    let was_open = menu.is_open();
-                    match menu.click(e.event_x, e.event_y) {
-                        Action::Command(c) => {
-                            if c == "IDM_VOTHER" {
-                                list.view =
-                                    winfile_details::show(source, ui.w, list.view_ids, list.view)?;
-                                let chars =
-                                    ui.width.saturating_sub(ui.tree_width(panes) + 14) as usize / 6;
-                                println!(
-                                    "WINFILE_COLUMNS {}",
-                                    list.view_ids.format_header(list.view, chars)
-                                );
-                            } else if matches!(
-                                c.as_str(),
-                                "IDM_BOTH" | "IDM_TREEONLY" | "IDM_DIRONLY"
-                            ) {
-                                panes = match c.as_str() {
-                                    "IDM_BOTH" => Panes::Both,
-                                    "IDM_TREEONLY" => Panes::Tree,
-                                    _ => Panes::Directory,
-                                };
-                                println!("WINFILE_PANES {c}");
-                            } else if c == "IDM_EXPONE" {
-                                if let Err(e) = tree.expand(tree.selected) {
-                                    eprintln!("WINFILE_TREE_ERROR {e}");
-                                }
-                            } else if c == "IDM_COLLAPSE" {
-                                tree.collapse(tree.selected);
-                            } else if let Some(id) = wm.resolve(&c) {
-                                if !list.command(id)? {
-                                    break;
-                                }
-                                tree.sync(&list.path)?;
-                            }
-                            last_click = None;
+                    let rects = ui.path_rects();
+                    if !menu.is_open() && rects[0].contains(e.event_x, e.event_y) {
+                        controls.path = Some(Editor::new(list.path.to_string_lossy().into_owned()));
+                        last_click = None;
+                    } else if !menu.is_open() && rects[1].contains(e.event_x, e.event_y) {
+                        if let Some(p) = list.path.parent().map(Path::to_path_buf) {
+                            navigate(&mut list, &mut tree, &mut controls, p);
                         }
-                        Action::Redraw => {}
-                        Action::None if !was_open => {
-                            let y = e.event_y - (BAR_H as i16 + 20 + ROW_HEIGHT);
-                            if y >= 0 {
-                                if tree_area {
-                                    let idx = tree.offset + (y / ROW_HEIGHT) as usize;
-                                    if let Some(&i) = tree.visible.get(idx) {
-                                        let (depth, _, maybe, _) = tree.row(i).unwrap();
-                                        let marker = 10 + 14 * i16::from(depth);
-                                        if maybe && e.event_x >= marker && e.event_x < marker + 12 {
-                                            let previous = tree.selected;
-                                            if let Err(err) = tree.toggle(i) {
-                                                eprintln!("WINFILE_TREE_ERROR {err}");
-                                            } else if previous != tree.selected {
-                                                let path =
-                                                    tree.path(tree.selected).unwrap().to_path_buf();
-                                                if let Err(err) = list.open_path(path) {
-                                                    eprintln!("WINFILE_TREE_ERROR {err}");
-                                                    tree.sync(&list.path)?;
-                                                }
+                        last_click = None;
+                    } else if !menu.is_open() && rects[2].contains(e.event_x, e.event_y) {
+                        navigate(&mut list, &mut tree, &mut controls, PathBuf::from("/"));
+                        last_click = None;
+                    } else if !menu.is_open() && rects[3].contains(e.event_x, e.event_y) {
+                        match winfile_fs::home() {
+                            Ok(p) => navigate(&mut list, &mut tree, &mut controls, p),
+                            Err(e) => controls.error(e),
+                        }
+                        last_click = None;
+                    } else {
+                        controls.path = None;
+                        let was_open = menu.is_open();
+                        match menu.click(e.event_x, e.event_y) {
+                            Action::Command(cmd) => {
+                                match cmd.as_str() {
+                                    "IDM_OPEN" => {
+                                        open_selection(&mut list, &mut tree, &mut controls, false)
+                                    }
+                                    "IDM_ATTRIBS" => {
+                                        open_selection(&mut list, &mut tree, &mut controls, true)
+                                    }
+                                    "IDM_COPY" => {
+                                        begin_operation(&list, &mut controls, Operation::Copy)
+                                    }
+                                    "IDM_MOVE" => {
+                                        begin_operation(&list, &mut controls, Operation::Move)
+                                    }
+                                    "IDM_RENAME" => {
+                                        begin_operation(&list, &mut controls, Operation::Rename)
+                                    }
+                                    "IDM_DELETE" => {
+                                        begin_operation(&list, &mut controls, Operation::Delete)
+                                    }
+                                    "IDM_MAKEDIR" => begin_mkdir(&mut controls),
+                                    "IDM_RUN" => controls.error(
+                                        "program execution is not available in File Manager",
+                                    ),
+                                    "IDM_VOTHER" => {
+                                        match winfile_details::show(
+                                            source,
+                                            ui.w,
+                                            list.view_ids,
+                                            list.view,
+                                        ) {
+                                            Ok(v) => {
+                                                list.view = v;
+                                                let chars = ui
+                                                    .width
+                                                    .saturating_sub(ui.tree_width(panes) + 14)
+                                                    as usize
+                                                    / 6;
+                                                println!(
+                                                    "WINFILE_COLUMNS {}",
+                                                    list.view_ids.format_header(list.view, chars)
+                                                );
                                             }
-                                        } else if let Some(path) =
-                                            tree.path(i).map(Path::to_path_buf)
-                                        {
-                                            match list.open_path(path) {
-                                                Ok(()) => {
-                                                    tree.select(i)?;
+                                            Err(e) => controls.error(e),
+                                        }
+                                    }
+                                    "IDM_BOTH" | "IDM_TREEONLY" | "IDM_DIRONLY" => {
+                                        panes = match cmd.as_str() {
+                                            "IDM_BOTH" => Panes::Both,
+                                            "IDM_TREEONLY" => Panes::Tree,
+                                            _ => Panes::Directory,
+                                        };
+                                        println!("WINFILE_PANES {cmd}");
+                                    }
+                                    "IDM_EXPONE" => {
+                                        if let Err(e) = tree.expand(tree.selected) {
+                                            controls.error(e);
+                                        }
+                                    }
+                                    "IDM_COLLAPSE" => tree.collapse(tree.selected),
+                                    _ => {
+                                        if let Some(id) = wm.resolve(&cmd) {
+                                            match list.command(id) {
+                                                Ok(false) => break,
+                                                Ok(true) => {
+                                                    if let Err(e) = tree.sync(&list.path) {
+                                                        controls.error(e);
+                                                    }
+                                                }
+                                                Err(e) => controls.error(e),
+                                            }
+                                        }
+                                    }
+                                }
+                                last_click = None;
+                            }
+                            Action::None if !was_open => {
+                                let y = e.event_y - (BAR_H as i16 + 20 + ROW_HEIGHT);
+                                if y >= 0 && e.event_y < (ui.height.saturating_sub(24)) as i16 {
+                                    if tree_area {
+                                        let idx = tree.offset + (y / ROW_HEIGHT) as usize;
+                                        if let Some(&i) = tree.visible.get(idx) {
+                                            let (depth, _, maybe, _) = tree.row(i).unwrap();
+                                            let marker = 10 + 14 * i16::from(depth);
+                                            if maybe
+                                                && e.event_x >= marker
+                                                && e.event_x < marker + 12
+                                            {
+                                                let previous = tree.selected;
+                                                if let Err(err) = tree.toggle(i) {
+                                                    controls.error(err);
+                                                } else if previous != tree.selected {
+                                                    if let Some(path) = tree
+                                                        .path(tree.selected)
+                                                        .map(Path::to_path_buf)
+                                                    {
+                                                        navigate(
+                                                            &mut list,
+                                                            &mut tree,
+                                                            &mut controls,
+                                                            path,
+                                                        );
+                                                    }
+                                                }
+                                            } else if let Some(path) =
+                                                tree.path(i).map(Path::to_path_buf)
+                                            {
+                                                navigate(
+                                                    &mut list,
+                                                    &mut tree,
+                                                    &mut controls,
+                                                    path.clone(),
+                                                );
+                                                if list.path == path {
                                                     println!(
                                                         "WINFILE_TREE_OPEN {}",
                                                         list.path.display()
                                                     );
                                                 }
-                                                Err(err) => eprintln!("WINFILE_TREE_ERROR {err}"),
                                             }
                                         }
                                         last_click = None;
-                                    }
-                                } else if panes != Panes::Tree {
-                                    let idx = list.offset + (y / ROW_HEIGHT) as usize;
-                                    if idx < list.ordered.len() {
-                                        list.selected = Some(idx);
-                                        if let Some((old, time)) = last_click {
-                                            if old == idx && e.time.wrapping_sub(time) < 450 {
-                                                list.open_selected()?;
-                                                tree.sync(&list.path)?;
-                                                last_click = None;
-                                            } else {
-                                                last_click = Some((idx, e.time));
+                                    } else if panes != Panes::Tree {
+                                        let idx = list.offset + (y / ROW_HEIGHT) as usize;
+                                        if idx < list.ordered.len() {
+                                            list.selected = Some(idx);
+                                            if let Some((path, _)) = list.selected_entry() {
+                                                let p = path.to_path_buf();
+                                                if last_click.as_ref().is_some_and(|(old, t)| {
+                                                    old == &p && e.time.wrapping_sub(*t) < 450
+                                                }) {
+                                                    open_selection(
+                                                        &mut list,
+                                                        &mut tree,
+                                                        &mut controls,
+                                                        false,
+                                                    );
+                                                    last_click = None;
+                                                } else {
+                                                    last_click = Some((p, e.time));
+                                                }
                                             }
                                         } else {
-                                            last_click = Some((idx, e.time));
+                                            list.selected = None;
+                                            last_click = None;
                                         }
                                     }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-                ui.draw(&menu, &list, &tree, panes)?;
             }
             Event::KeyPress(e) => {
-                let k = keysyms(&ui, e.detail)?;
-                if k.contains(&0xff1b) {
+                let k = actual_key(&ui, &e)?;
+                let ctrl = e.state.contains(KeyButMask::CONTROL);
+                let alt = e.state.contains(KeyButMask::MOD1);
+                let shift = e.state.contains(KeyButMask::SHIFT);
+                last_click = None;
+                if controls.modal.is_some() {
+                    handle_modal_key(&mut list, &mut tree, &mut controls, k, ctrl);
+                } else if let Some(mut editor) = controls.path.take() {
+                    match k {
+                        0xff1b => {}
+                        0xff0d => navigate_input(&mut list, &mut tree, &mut controls, &editor.text),
+                        _ => {
+                            editor.key(k, ctrl);
+                            controls.path = Some(editor);
+                        }
+                    }
+                } else if ctrl && matches!(k, 0x6c | 0x4c) {
+                    menu.close();
+                    controls.path = Some(Editor::new(list.path.to_string_lossy().into_owned()));
+                } else if (alt && k == 0xff52) || k == 0xff08 {
+                    if let Some(p) = list.path.parent().map(Path::to_path_buf) {
+                        navigate(&mut list, &mut tree, &mut controls, p);
+                    }
+                } else if alt && k == 0xff50 {
+                    match winfile_fs::home() {
+                        Ok(p) => navigate(&mut list, &mut tree, &mut controls, p),
+                        Err(e) => controls.error(e),
+                    }
+                } else if ctrl && k == 0xff50 {
+                    navigate(&mut list, &mut tree, &mut controls, PathBuf::from("/"));
+                } else if ctrl && shift && matches!(k, 0x6e | 0x4e) {
+                    begin_mkdir(&mut controls);
+                } else if k == 0xff1b {
                     if menu.is_open() {
                         menu.close();
                     } else {
                         break;
                     }
-                } else if k.contains(&0xff0d) {
-                    list.open_selected()?;
-                    tree.sync(&list.path)?;
-                } else if k.contains(&0xffc2) {
-                    list.reload()?;
-                    tree = Tree::new(&list.path)?;
+                } else if k == 0xff0d {
+                    open_selection(&mut list, &mut tree, &mut controls, alt);
+                } else if k == 0xffc4 {
+                    begin_operation(&list, &mut controls, Operation::Move);
+                } else if k == 0xffc5 {
+                    begin_operation(&list, &mut controls, Operation::Copy);
+                } else if k == 0xffbf {
+                    begin_operation(&list, &mut controls, Operation::Rename);
+                } else if k == 0xffff {
+                    begin_operation(&list, &mut controls, Operation::Delete);
+                } else if k == 0xffc2 {
+                    match list.reload() {
+                        Ok(()) => match Tree::new(&list.path) {
+                            Ok(t) => tree = t,
+                            Err(e) => controls.error(e),
+                        },
+                        Err(e) => controls.error(e),
+                    }
+                } else if matches!(k, 0xff52 | 0xff54 | 0xff50 | 0xff57 | 0xff55 | 0xff56)
+                    && !list.ordered.is_empty()
+                {
+                    let max = list.ordered.len() - 1;
+                    let old = list.selected.unwrap_or(0);
+                    let visible = ui.visible_lines().max(1);
+                    let idx = match k {
+                        0xff52 => old.saturating_sub(1),
+                        0xff54 => (old + 1).min(max),
+                        0xff50 => 0,
+                        0xff57 => max,
+                        0xff55 => old.saturating_sub(visible),
+                        _ => (old + visible).min(max),
+                    };
+                    list.selected = Some(idx);
+                    if idx < list.offset {
+                        list.offset = idx;
+                    } else if idx >= list.offset + visible {
+                        list.offset = idx + 1 - visible;
+                    }
                 }
-                ui.draw(&menu, &list, &tree, panes)?;
             }
-            Event::DestroyNotify(e) if e.window == ui.w => break,
-            _ => {}
+            _ => continue,
         }
+        ui.draw(&menu, &list, &tree, panes, &controls)?;
     }
     Ok(())
 }
+
 fn proof(ids: Ids) -> R<()> {
     for (name, pat, expected) in [
         ("README", "*.*", true),
@@ -935,22 +1653,44 @@ fn proof(ids: Ids) -> R<()> {
     Ok(())
 }
 pub fn run() -> R<()> {
-    let mut a = std::env::args().skip(1);
-    let src =
-        PathBuf::from(a.next().ok_or(
-            "usage: winfile-native SOURCE_ROOT DIRECTORY [--filter SPEC] [--smoke|--proof]",
-        )?);
-    let dir = PathBuf::from(a.next().ok_or("missing directory")?);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let src=PathBuf::from(args.next().ok_or("usage: winfile-native SOURCE_ROOT [DIRECTORY | --directory DIRECTORY] [--filter SPEC] [--smoke|--proof]")?);
+    let mut dir = None;
+    let mut explicit = false;
+    if args
+        .peek()
+        .is_some_and(|a| !a.to_string_lossy().starts_with('-'))
+    {
+        dir = args.next().map(PathBuf::from);
+    }
     let mut spec = "*.*".to_string();
     let mut mode = "";
-    while let Some(arg) = a.next() {
-        match arg.as_str() {
-            "--filter" => spec = a.next().ok_or("missing filter")?,
-            "--smoke" if mode.is_empty() => mode = "smoke",
-            "--proof" if mode.is_empty() => mode = "proof",
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--directory") if dir.is_none() => {
+                dir = Some(PathBuf::from(args.next().ok_or("missing directory")?));
+                explicit = true;
+            }
+            Some("--filter") => {
+                spec = args
+                    .next()
+                    .ok_or("missing filter")?
+                    .into_string()
+                    .map_err(|_| "filter must be UTF-8")?
+            }
+            Some("--smoke") if mode.is_empty() => mode = "smoke",
+            Some("--proof") if mode.is_empty() => mode = "proof",
             _ => return Err("invalid argument".into()),
         }
     }
+    let dir = match dir {
+        Some(p) if !explicit && mode.is_empty() && winfile_fs::legacy_scratch(&p) => {
+            println!("WINFILE_LEGACY_START_HOME");
+            winfile_fs::home()?
+        }
+        Some(p) => p,
+        None => winfile_fs::home()?,
+    };
     let ids = Ids::load(&src)?;
     proof(ids)?;
     winfile_tree::proof()?;

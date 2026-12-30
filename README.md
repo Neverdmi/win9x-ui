@@ -11,8 +11,8 @@ The complete application inventory and individual milestone limitations are trac
 | Component | Native proof and current scope |
 |---|---|
 | Program Manager | Original menu resources, original New dialog procedure, original group layout/hit testing, external ICO drawing and explicit native app launches |
-| File Manager | Original file sorting and DOS wildcard filtering on real Linux directory data, native menu and navigation |
-| Task Manager | Original task-selection and action handlers with native X11 window enumeration and focus |
+| File Manager | Original sorting/filtering, real Linux HOME and path entry, directory navigation, copy/move/rename/create/delete with confirmation, bounded file preview |
+| Task Manager | Original task-selection/action handlers, click-to-focus, persistent Task List, minimized-window restore |
 | Control Panel | Original applet enumeration, icon resources and activation; original keyboard dialog with local preview/commit/cancel |
 | Clock | Original drawing routines and geometry table, live analog clock with native X11 output |
 | Notepad | Original load/save/search/new/date logic with native text editing; explicit create-new output |
@@ -89,12 +89,15 @@ See [Native X11 session runner](docs/native-x11-session.md) for details.
 
 ## Modern desktop controls
 
-- Drag a window border/corner to resize. Double-click the title to maximize/restore.
+- Click to focus and raise a window; moving the mouse never switches focus. Drag a border/corner to resize; double-click the title to maximize/restore.
 - **Alt+Tab** switches windows (also restores minimized windows).
 - **Alt+F4** requests cooperative close.
 - **Super+Up / Super+Down** maximize/restore or minimize.
 - **Super+Return** opens Terminal with a real local interactive Bash.
 - **Super+S** opens Settings.
+- **Super+E** opens File Manager; Ctrl+L enters an arbitrary accessible Linux directory.
+- **Ctrl+Shift+Esc** opens Task Manager.
+- In Program Manager, arrows select icons and Enter launches the selected app. Notepad supports mouse caret placement, drag selection and scrolling. See [native input](docs/input-modernization.md).
 
 Open the Settings button in Control Panel to manage saved Wi-Fi connections and
 radio state, XRandR display modes, volume, keyboard shortcuts and system memory.

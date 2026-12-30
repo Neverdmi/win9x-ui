@@ -18,6 +18,8 @@ pub enum Action {
     Minimize,
     Terminal,
     Settings,
+    Files,
+    Tasks,
 }
 impl Action {
     fn parse(s: &str) -> Option<Self> {
@@ -28,11 +30,16 @@ impl Action {
             "minimize" => Some(Self::Minimize),
             "terminal" => Some(Self::Terminal),
             "settings" => Some(Self::Settings),
+            "files" => Some(Self::Files),
+            "tasks" => Some(Self::Tasks),
             _ => None,
         }
     }
     fn launch(self) -> bool {
-        matches!(self, Self::Terminal | Self::Settings)
+        matches!(
+            self,
+            Self::Terminal | Self::Settings | Self::Files | Self::Tasks
+        )
     }
 }
 const SHIFT: u8 = 1;
@@ -105,6 +112,8 @@ fn defaults() -> BTreeMap<Action, Chord> {
         (Action::Minimize, "Super+Down"),
         (Action::Terminal, "Super+Return"),
         (Action::Settings, "Super+s"),
+        (Action::Files, "Super+e"),
+        (Action::Tasks, "Ctrl+Shift+Escape"),
     ]
     .into_iter()
     .map(|(a, s)| (a, chord(s).unwrap()))

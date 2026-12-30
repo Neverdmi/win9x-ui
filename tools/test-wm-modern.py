@@ -6,8 +6,8 @@ import subprocess
 import sys
 import tempfile
 import time
-if len(sys.argv)!=4 or not os.environ.get("DISPLAY","").startswith(":"):
-    raise SystemExit("usage: xvfb-run -a python3 tools/test-wm-modern.py WM CONFIG.ASM RC_MED.RC")
+if len(sys.argv) not in (4,7) or not os.environ.get("DISPLAY","").startswith(":"):
+    raise SystemExit("usage: xvfb-run -a python3 tools/test-wm-modern.py WM CONFIG.ASM RC_MED.RC [TASKMAN TASKMAN.H TASKMAN.RC]")
 x=C.CDLL("libX11.so.6"); t=C.CDLL("libXtst.so.6")
 P=C.c_void_p;U=C.c_ulong;I=C.c_int;UI=C.c_uint
 def bind(name,args,ret=I):
@@ -19,7 +19,7 @@ query=bind("XQueryTree",[P,U,C.POINTER(U),C.POINTER(U),C.POINTER(P),C.POINTER(UI
 geom=bind("XGetGeometry",[P,U,C.POINTER(U),C.POINTER(I),C.POINTER(I)]+[C.POINTER(UI)]*4)
 focus=bind("XGetInputFocus",[P,C.POINTER(U),C.POINTER(I)])
 atom=bind("XInternAtom",[P,C.c_char_p,I],U);protocol=bind("XSetWMProtocols",[P,U,C.POINTER(U),I])
-pending=bind("XPending",[P]);nextev=bind("XNextEvent",[P,P]);free=bind("XFree",[P])
+select_input=bind("XSelectInput",[P,U,C.c_long]);pending=bind("XPending",[P]);nextev=bind("XNextEvent",[P,P]);free=bind("XFree",[P])
 sync=bind("XSync",[P,I]);close=bind("XCloseDisplay",[P])
 keycode=bind("XKeysymToKeycode",[P,U],UI)
 prop=bind("XChangeProperty",[P,U,U,U,I,I,P,I])
@@ -80,6 +80,22 @@ ALT=0xffe9;SUPER=0xffeb;CTRL=0xffe3
 UP=0xff52;DOWN=0xff54;TAB=0xff09;F4=0xffc1;F3=0xffc0
 class Message(C.Structure):
     _fields_=[("type",I),("serial",U),("send_event",I),("display",P),("window",U),("message_type",U),("format",I),("data",C.c_long*5)]
+class ButtonEvent(C.Structure):
+    _fields_=[("type",I),("serial",U),("send_event",I),("display",P),("window",U),("root",U),("subwindow",U),("time",U),("x",I),("y",I),("x_root",I),("y_root",I),("state",UI),("button",UI),("same_screen",I)]
+def button_events(w):
+    out=[]
+    while pending(display):
+        raw=C.create_string_buffer(192);nextev(display,raw)
+        if C.cast(raw,C.POINTER(I)).contents.value in (4,5):
+            ev=C.cast(raw,C.POINTER(ButtonEvent)).contents
+            if ev.window==w:out.append((ev.type,ev.button,ev.send_event))
+    return out
+def stack():
+    r,p,ptr,n=U(),U(),P(),UI()
+    assert query(display,root,C.byref(r),C.byref(p),C.byref(ptr),C.byref(n))
+    out=list(C.cast(ptr,C.POINTER(U))[:n.value]) if ptr else []
+    if ptr:free(ptr)
+    return out
 def close_message(w,delete):
     while pending(display):
         raw=C.create_string_buffer(192);nextev(display,raw)
@@ -109,6 +125,22 @@ with tempfile.TemporaryDirectory(prefix="winui-wm-qa-") as td:
         mapw(display,b);sync(display,0);fb=wait(lambda:parent(b),"adopt b")
         wait(lambda:selected()==b,"focus b")
         ca=geometry(a);normal=geometry(fa);rw,rh=geometry(root)[2:]
+        # Real mouse transit over another title or client must not steal focus.
+        # The first click must focus AND arrive once at the application's child.
+        child=create(display,a,12,12,60,32,0,0,0xaaaaaa)
+        select_input(display,child,(1<<2)|(1<<3));mapw(display,child);sync(display,0)
+        fx,fy,_,_=normal
+        point(fx+80,fy+12);time.sleep(.2);assert selected()==b
+        point(fx+ca[0]+20,fy+ca[1]+20);time.sleep(.2)
+        assert selected()==b and stack().index(fa)<stack().index(fb)
+        button(True);button(False)
+        wait(lambda:selected()==a,"client click focus")
+        assert stack().index(fa)>stack().index(fb)
+        events=button_events(child);assert events==[(4,1,0),(5,1,0)],events
+        point(430,140);time.sleep(.2);assert selected()==a
+        click(430,140);wait(lambda:selected()==b,"click selects second client")
+        destroy(display,child);sync(display,0)
+
         # Original maximize bitmap and original restore bitmap.
         fx,fy,fw,fh=normal
         click(fx+fw-ca[0]-10,fy+ca[0]+6)
@@ -161,6 +193,60 @@ with tempfile.TemporaryDirectory(prefix="winui-wm-qa-") as td:
         chord(SUPER,UP);wait(lambda:geometry(fa)==(0,0,rw,rh),"invalid config fallback")
         chord(SUPER,UP);wait(lambda:geometry(fa)==resized,"fallback restore")
         chord(ALT,F4);wait(lambda:close_message(a,delete.value),"fallback cooperative close")
+        # Fixed-coordinate program groups must not open beyond a smaller root.
+        off=create(display,root,rw-40,rh-10,140,90,0,0,0xc0c0c0)
+        store(display,off,b"Offscreen group fixture");mapw(display,off);sync(display,0)
+        of=wait(lambda:parent(off),"adopt offscreen group")
+        ox,oy,ow,oh=geometry(of)
+        assert ox>=0 and oy>=0 and ox+ow<=rw and oy+oh<=rh,(ox,oy,ow,oh)
+        destroy(display,off);sync(display,0)
+        wait(lambda:off not in property32(root,b"_NET_CLIENT_LIST"),"remove offscreen fixture")
+        if len(sys.argv)==7:
+            task=subprocess.Popen(sys.argv[4:7],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
+            try:
+                task_id=wait(lambda:next((w for w in property32(root,b"_NET_CLIENT_LIST") if w not in (a,b)),None),"Task Manager opens")
+                tf=wait(lambda:parent(task_id),"Task Manager framed")
+                wait(lambda:selected()==task_id,"Task Manager focused")
+                point(430,140);time.sleep(.3)
+                assert selected()==task_id and task.poll() is None and is_mapped(tf)==2
+                # Clicking normal application changes focus, but not Task Manager
+                # lifetime or its original topmost stacking state.
+                click(430,140);wait(lambda:selected()==b,"click second with Task Manager open")
+                time.sleep(.3)
+                assert task.poll() is None and is_mapped(tf)==2 and is_mapped(task_id)==2
+                above=atom(display,b"_NET_WM_STATE_ABOVE",0)
+                assert above in property32(task_id,b"_NET_WM_STATE")
+                assert stack().index(tf)>stack().index(fb)
+                tx,ty,_,_=geometry(tf);cx,cy,_,_=geometry(task_id)
+                click(tx+cx+250,ty+cy+150) # original Cancel button
+                wait(lambda:task.poll() is not None,"Task Manager mouse Cancel")
+                assert task.returncode==0
+                print("TASKMAN_MOUSE_PASS hover retains focus, click changes focus, original topmost preserved, actual Cancel")
+            finally:
+                if task.poll() is None:task.terminate()
+                out,err=task.communicate(timeout=5)
+                if out:print(out)
+                if err:print(err,file=sys.stderr)
+        if len(sys.argv)==7:
+            # A minimized client remains a task; selecting it restores its frame.
+            click(430,140);wait(lambda:selected()==b,"focus second before minimizing")
+            chord(SUPER,DOWN);wait(lambda:is_mapped(fb)==0,"minimize second for Task List")
+            task=subprocess.Popen(sys.argv[4:7],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
+            try:
+                task_id=wait(lambda:next((w for w in property32(root,b"_NET_CLIENT_LIST") if w not in (a,b)),None),"Task Manager minimized client")
+                tf=wait(lambda:parent(task_id),"Task Manager framed again")
+                tx,ty,_,_=geometry(tf);cx,cy,_,_=geometry(task_id)
+                # The original list box enumerates First native client, Second native client.
+                click(tx+cx+50,ty+cy+29)
+                click(tx+cx+30,ty+cy+150)
+                wait(lambda:is_mapped(fb)==2 and selected()==b,"Task List restores minimized client")
+                wait(lambda:task.poll() is not None,"Task List switch completes")
+                print("TASKMAN_MINIMIZED_RESTORE_PASS")
+            finally:
+                if task.poll() is None:task.terminate()
+                out,err=task.communicate(timeout=5)
+                if out:print(out)
+                if err:print(err,file=sys.stderr)
         destroy(display,a);destroy(display,b);sync(display,0)
         print("WM_MODERN_X11_PASS original min/max/restore, edges/corners, hidden restore, double-click, four default bindings, live reload + duplicate fallback, explicit launcher argv")
     finally:

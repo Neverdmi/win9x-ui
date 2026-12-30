@@ -8,13 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DEFAULTS: [(&str, &str); 6] = [
+pub const DEFAULTS: [(&str, &str); 8] = [
     ("close", "Alt+F4"),
     ("cycle", "Alt+Tab"),
     ("maximize", "Super+Up"),
     ("minimize", "Super+Down"),
     ("terminal", "Super+Return"),
     ("settings", "Super+s"),
+    ("files", "Super+e"),
+    ("tasks", "Ctrl+Shift+Escape"),
 ];
 
 pub fn call(exe: &str, args: &[&str], seconds: u64) -> Result<String, String> {

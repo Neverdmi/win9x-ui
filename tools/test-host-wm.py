@@ -32,6 +32,12 @@ focus = bind("XGetInputFocus", [P,C.POINTER(U),C.POINTER(I)])
 atom = bind("XInternAtom", [P,C.c_char_p,I], U)
 getprop = bind("XGetWindowProperty",[P,U,U,C.c_long,C.c_long,I,U,C.POINTER(U),C.POINTER(I),C.POINTER(U),C.POINTER(U),C.POINTER(P)])
 free = bind("XFree",[P])
+select = bind("XSelectInput",[P,U,C.c_long])
+pending = bind("XPending",[P])
+next_event = bind("XNextEvent",[P,P])
+xt = C.CDLL("libXtst.so.6")
+xt.XTestFakeMotionEvent.argtypes = [P,I,I,I,U]
+xt.XTestFakeButtonEvent.argtypes = [P,C.c_uint,I,U]
 display = open_display(None)
 assert display
 root = root_window(display)
@@ -71,6 +77,19 @@ try:
     wait_for(lambda: values(root,"_NET_CLIENT_LIST")==[a,b] and values(root,"_NET_ACTIVE_WINDOW")==[b])
     f,rev=U(),I();focus(display,C.byref(f),C.byref(rev))
     assert f.value==b
+    select(display,a,(1<<2)|(1<<3));sync(display,0)
+    xt.XTestFakeMotionEvent(display,0,40,40,0);sync(display,0);time.sleep(.2)
+    assert values(root,"_NET_ACTIVE_WINDOW")==[b]
+    xt.XTestFakeButtonEvent(display,1,1,0);xt.XTestFakeButtonEvent(display,1,0,0);sync(display,0)
+    wait_for(lambda:values(root,"_NET_ACTIVE_WINDOW")==[a])
+    time.sleep(.15);sync(display,0)
+    events=[]
+    while pending(display):
+        raw=C.create_string_buffer(192);next_event(display,raw)
+        kind=C.cast(raw,C.POINTER(I)).contents.value
+        if kind in (4,5):events.append(kind)
+    assert events==[4,5],events
+
     move_resize(display,b,210,30,130,100);sync(display,0)
     wait_for(lambda: geometry(b)==(210,30,130,100))
     unmap(display,b);sync(display,0)

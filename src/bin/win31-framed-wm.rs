@@ -30,6 +30,7 @@ struct Managed {
     w: u16,
     h: u16,
     minimized: bool,
+    above: bool,
     restore: Option<Geometry>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +95,7 @@ struct Atoms {
     clients: u32,
     active: u32,
     net_state: u32,
+    above: u32,
     hidden: u32,
     max_h: u32,
     max_v: u32,
@@ -255,6 +257,7 @@ impl Host {
             clients: atom(b"_NET_CLIENT_LIST")?,
             active: atom(b"_NET_ACTIVE_WINDOW")?,
             net_state: atom(b"_NET_WM_STATE")?,
+            above: atom(b"_NET_WM_STATE_ABOVE")?,
             hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
             max_h: atom(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
             max_v: atom(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
@@ -543,8 +546,12 @@ impl Host {
         let ch = g.height.max(32);
         let (fw, fh) = self.dimensions(cw, ch);
         let frame = self.c.generate_id()?;
-        let x = i32::from(g.x).max(0);
-        let y = i32::from(g.y).max(0);
+        // Original group layouts have fixed coordinates. At first mapping,
+        // keep the entire frame visible where it fits; for larger windows
+        // keep the upper-left caption accessible instead of opening off-screen.
+        let screen = self.c.get_geometry(self.root)?.reply()?;
+        let x = i32::from(g.x).clamp(0, i32::from(screen.width.saturating_sub(fw)));
+        let y = i32::from(g.y).clamp(0, i32::from(screen.height.saturating_sub(fh)));
         let bg = self.color(0xc0c0c0)?;
         self.c
             .create_window(
@@ -564,8 +571,7 @@ impl Host {
                         | EventMask::SUBSTRUCTURE_NOTIFY
                         | EventMask::BUTTON_PRESS
                         | EventMask::BUTTON_RELEASE
-                        | EventMask::BUTTON_MOTION
-                        | EventMask::ENTER_WINDOW,
+                        | EventMask::BUTTON_MOTION,
                 ),
             )?
             .check()?;
@@ -573,8 +579,7 @@ impl Host {
         self.c
             .change_window_attributes(
                 w,
-                &ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::ENTER_WINDOW),
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
             )?
             .check()?;
         self.c
@@ -589,6 +594,31 @@ impl Host {
         self.c
             .reparent_window(w, frame, self.left as i16, self.top as i16)?
             .check()?;
+        // A click anywhere in the client (including child controls) selects its
+        // window, but must then reach the original application unchanged. The
+        // passive grab freezes only the pointer until ReplayPointer.
+        match self
+            .c
+            .grab_button(
+                false,
+                w,
+                EventMask::BUTTON_PRESS,
+                GrabMode::SYNC,
+                GrabMode::ASYNC,
+                0u32,
+                0u32,
+                ButtonIndex::ANY,
+                ModMask::ANY,
+            )?
+            .check()
+        {
+            Ok(()) => {}
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Access => {
+                eprintln!("client {w}: click-to-focus grab conflicts with app grab");
+            }
+            Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Window => {}
+            Err(e) => return Err(e.into()),
+        }
         let m = Managed {
             client: w,
             frame,
@@ -597,6 +627,12 @@ impl Host {
             w: cw,
             h: ch,
             minimized: false,
+            above: self
+                .c
+                .get_property(false, w, self.atoms.net_state, AtomEnum::ATOM, 0, 32)?
+                .reply()?
+                .value32()
+                .is_some_and(|mut v| v.any(|a| a == self.atoms.above)),
             restore: None,
         };
         self.known.insert(w, m);
@@ -608,6 +644,34 @@ impl Host {
         self.activate(w, true)?;
         self.draw(w)?;
         self.publish()
+    }
+    // Honor the original Task Manager's requested topmost property. Other
+    // above windows retain their relative order; normal activation stays below.
+    fn enforce_above(&self, raised: u32) -> R<()> {
+        let Some(m) = self.known.get(&raised) else {
+            return Ok(());
+        };
+        if m.above || !self.known.values().any(|v| v.above && !v.minimized) {
+            return Ok(());
+        }
+        let children = self.c.query_tree(self.root)?.reply()?.children;
+        for frame in children {
+            if self
+                .known
+                .values()
+                .any(|v| v.frame == frame && v.above && !v.minimized)
+            {
+                tolerant(
+                    self.c
+                        .configure_window(
+                            frame,
+                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                        )?
+                        .check(),
+                )?;
+            }
+        }
+        Ok(())
     }
     fn activate(&mut self, w: u32, raise: bool) -> R<()> {
         let Some(mut m) = self.known.get(&w).copied() else {
@@ -629,6 +693,7 @@ impl Host {
                     )?
                     .check(),
             )?;
+            self.enforce_above(w)?;
         }
         if self.active == Some(w) {
             return Ok(());
@@ -660,6 +725,11 @@ impl Host {
         self.order.retain(|x| *x != w);
         self.hit.remove(&w);
         if withdraw {
+            tolerant(
+                self.c
+                    .ungrab_button(ButtonIndex::ANY, w, ModMask::ANY)?
+                    .check(),
+            )?;
             tolerant(
                 self.c
                     .reparent_window(
@@ -729,6 +799,9 @@ impl Host {
         if m.minimized {
             bits.push(self.atoms.hidden);
         }
+        if m.above {
+            bits.push(self.atoms.above);
+        }
         if m.restore.is_some() {
             bits.extend([self.atoms.max_h, self.atoms.max_v]);
         }
@@ -761,6 +834,9 @@ impl Host {
         }
         if !tolerant(self.c.configure_window(m.frame, &aux)?.check())? {
             return Ok(());
+        }
+        if stack.is_some() {
+            self.enforce_above(m.client)?;
         }
         if !tolerant(
             self.c
@@ -886,7 +962,7 @@ impl Host {
                     self.minimize(w)?;
                 }
             }
-            Action::Terminal | Action::Settings => {
+            Action::Terminal | Action::Settings | Action::Files | Action::Tasks => {
                 if let Err(e) = self.launches.launch(a, &self.display) {
                     eprintln!("native shortcut launch failed: {e}");
                 }
@@ -1114,9 +1190,13 @@ impl Host {
                 Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_NAME) => {
                     self.draw(e.window)?
                 }
-                Event::EnterNotify(e) if e.mode == NotifyMode::NORMAL => {
-                    let w = self.client(e.event).unwrap_or(e.event);
-                    self.activate(w, false)?;
+                Event::ButtonPress(e) if self.known.contains_key(&e.event) => {
+                    let result = self.activate(e.event, true);
+                    // Replay even if the client disappears during activation.
+                    self.c
+                        .allow_events(Allow::REPLAY_POINTER, e.time)?
+                        .check()?;
+                    result?;
                 }
                 Event::ButtonPress(e) if e.detail == 1 => self.pointer_press(e)?,
                 Event::ButtonRelease(_) => self.drag = None,

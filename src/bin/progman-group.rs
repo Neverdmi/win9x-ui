@@ -102,6 +102,7 @@ struct MenuHost {
     state: win31_linux::model::State,
     ids: win31_linux::abi::Defines,
     launches: pm::LaunchMap,
+    hover: Option<(i16, i16)>,
 }
 fn launch(map: &pm::LaunchMap, id: u16, menu: bool) {
     match map.launch(id) {
@@ -142,10 +143,10 @@ fn draw_menu(
     gc: u32,
     menu: &MenuHost,
     width: i32,
-    colors: (u32, u32, u32),
+    colors: (u32, u32, u32, u32, u32),
     group_title: &str,
 ) -> R<()> {
-    let (black, grey, disabled) = colors;
+    let (black, grey, disabled, blue, white) = colors;
     conn.change_gc(gc, &ChangeGCAux::new().background(grey))?;
     let bar = win31_linux::model::BAR_H as i32;
     paint(conn, win, gc, grey, Rect::new(0, 0, width, bar + 20))?;
@@ -166,7 +167,11 @@ fn draw_menu(
     for panel in menu.state.panels() {
         for row in panel {
             let r = menu_rect(row.area);
-            paint(conn, win, gc, grey, r)?;
+            let highlighted =
+                row.enabled && menu.hover.is_some_and(|(x, y)| row.area.contains(x, y));
+            let bg = if highlighted { blue } else { grey };
+            paint(conn, win, gc, bg, r)?;
+            conn.change_gc(gc, &ChangeGCAux::new().background(bg))?;
             if row.separator {
                 paint(
                     conn,
@@ -180,19 +185,49 @@ fn draw_menu(
                     conn,
                     win,
                     gc,
-                    if row.enabled { black } else { disabled },
+                    if highlighted {
+                        white
+                    } else if row.enabled {
+                        black
+                    } else {
+                        disabled
+                    },
                     r.left + 7,
                     r.top + 16,
                     &row.label,
                 )?;
                 if row.submenu {
-                    label(conn, win, gc, black, r.right - 12, r.top + 16, ">")?;
+                    label(
+                        conn,
+                        win,
+                        gc,
+                        if highlighted { white } else { black },
+                        r.right - 12,
+                        r.top + 16,
+                        ">",
+                    )?;
                 }
             }
         }
     }
     Ok(())
 }
+fn nearest_item(items: &[pm::ItemInfo], (dx, dy): (i32, i32)) -> Option<u16> {
+    let first = items.first()?;
+    items
+        .iter()
+        .skip(1)
+        .filter_map(|item| {
+            let x = item.icon.left - first.icon.left;
+            let y = item.icon.top - first.icon.top;
+            let along = x * dx + y * dy;
+            let across = (x * dy - y * dx).abs();
+            (along > 0).then_some((i64::from(along) + 3 * i64::from(across), item.id))
+        })
+        .min()
+        .map(|(_, id)| id)
+}
+
 fn gui(
     file: GroupFile,
     icon: IconImage,
@@ -256,6 +291,8 @@ fn gui(
             EventMask::EXPOSURE
                 | EventMask::BUTTON_PRESS
                 | EventMask::KEY_PRESS
+                | EventMask::POINTER_MOTION
+                | EventMask::FOCUS_CHANGE
                 | EventMask::STRUCTURE_NOTIFY,
         ),
     )?
@@ -337,7 +374,7 @@ fn gui(
                 gc,
                 menu,
                 size.0,
-                (black, grey, disabled),
+                (black, grey, disabled, blue, white),
                 &file.title,
             )?;
         }
@@ -387,7 +424,11 @@ fn gui(
                         {
                             let id = m.ids.resolve(&symbol);
                             println!("ORIGINAL_PROGMAN_MENU_COMMAND {symbol} id={id:?}");
-                            if let Some(id) = id {
+                            if symbol == "IDM_OPEN" {
+                                if let Some(item) = group.positions().first() {
+                                    launch(&launches, item.id, false);
+                                }
+                            } else if let Some(id) = id {
                                 launch(&m.launches, id, true);
                             }
                         }
@@ -418,21 +459,83 @@ fn gui(
                     last_click = None;
                 }
             }
+            Event::MotionNotify(e) => {
+                if let Some(m) = menu.as_mut() {
+                    if m.state.is_open() {
+                        let pos = (e.event_x, e.event_y);
+                        let menu_changed = m.state.hover(pos.0, pos.1);
+                        if menu_changed || m.hover != Some(pos) {
+                            let previous = m.hover;
+                            m.hover = Some(pos);
+                            // Redraw only when the highlighted row changes, not on every pixel.
+                            let row_at = |p: Option<(i16, i16)>| {
+                                p.and_then(|(x, y)| {
+                                    m.state
+                                        .panels()
+                                        .iter()
+                                        .flatten()
+                                        .find(|r| r.enabled && r.area.contains(x, y))
+                                        .map(|r| r.area)
+                                })
+                            };
+                            if menu_changed || row_at(previous) != row_at(m.hover) {
+                                redraw(&group, size, menu.as_ref())?;
+                            }
+                        }
+                    }
+                }
+            }
+            Event::FocusOut(e) if e.mode == NotifyMode::NORMAL => {
+                last_click = None;
+                if let Some(m) = menu.as_mut() {
+                    if m.state.is_open() {
+                        m.state.close();
+                        m.hover = None;
+                        redraw(&group, size, menu.as_ref())?;
+                    }
+                }
+            }
             Event::KeyPress(e) => {
                 let map = conn.get_keyboard_mapping(e.detail, 1)?.reply()?;
                 if map.keysyms.contains(&0xff1b) {
                     if let Some(m) = menu.as_mut() {
                         if m.state.is_open() {
                             m.state.close();
+                            m.hover = None;
                             redraw(&group, size, menu.as_ref())?;
                             continue;
                         }
                     }
-                    break;
+                    continue;
                 }
-                if map.keysyms.contains(&0xff09) {
-                    group.rotate_selection();
+                if menu.as_ref().is_some_and(|m| m.state.is_open()) {
+                    continue;
+                }
+                if map.keysyms.contains(&0xff0d) || map.keysyms.contains(&0xff8d) {
+                    if let Some(item) = group.positions().first() {
+                        launch(&launches, item.id, false);
+                    }
+                } else if map.keysyms.contains(&0xff09) {
+                    if e.state.contains(KeyButMask::SHIFT) {
+                        if let Some(item) = group.positions().last() {
+                            group.select(item.id)?;
+                        }
+                    } else {
+                        group.rotate_selection();
+                    }
                     redraw(&group, size, menu.as_ref())?;
+                } else if let Some(direction) = map.keysyms.iter().find_map(|k| match k {
+                    0xff51 => Some((-1, 0)),
+                    0xff52 => Some((0, -1)),
+                    0xff53 => Some((1, 0)),
+                    0xff54 => Some((0, 1)),
+                    _ => None,
+                }) {
+                    let items = group.positions();
+                    if let Some(id) = nearest_item(&items, direction) {
+                        group.select(id)?;
+                        redraw(&group, size, menu.as_ref())?;
+                    }
                 }
             }
             Event::ClientMessage(e) if e.type_ == protocol && e.data.as_data32()[0] == delete => {
@@ -614,10 +717,34 @@ fn main() -> R<()> {
             if launches.ids().any(|id| !allowed.contains(&id)) {
                 return Err("mapping is not an enabled resource menu command".into());
             }
+            let mut menu = menu;
+            fn disable_unmapped(
+                entries: &mut [win31_linux::resource::Entry],
+                ids: &win31_linux::abi::Defines,
+                launches: &pm::LaunchMap,
+            ) {
+                use win31_linux::resource::Entry;
+                for entry in entries {
+                    match entry {
+                        Entry::Popup { entries, .. } => disable_unmapped(entries, ids, launches),
+                        Entry::Item {
+                            command, enabled, ..
+                        } => {
+                            *enabled &= command == "IDM_OPEN"
+                                || ids
+                                    .resolve(command)
+                                    .is_some_and(|id| launches.command(id).is_some());
+                        }
+                        Entry::Separator => {}
+                    }
+                }
+            }
+            disable_unmapped(&mut menu.entries, &ids, &launches);
             Some(MenuHost {
                 state: win31_linux::model::State::new(menu),
                 ids,
                 launches,
+                hover: None,
             })
         }
         _ => return Err("--menu and --header must be supplied together".into()),

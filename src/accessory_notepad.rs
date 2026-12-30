@@ -558,6 +558,29 @@ pub fn save_new(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Keep the editor's byte-offset selection compatible with the original edit
+// control. CRLF is one visible line break, not an extra clickable glyph.
+fn notepad_lines(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut offset = 0;
+    bytes
+        .split(|b| *b == b'\n')
+        .map(|line| {
+            let start = offset;
+            offset += line.len() + 1;
+            (
+                start,
+                start + line.strip_suffix(b"\r").unwrap_or(line).len(),
+            )
+        })
+        .collect()
+}
+
+fn notepad_hit(bytes: &[u8], row: usize, column: usize) -> usize {
+    notepad_lines(bytes)
+        .get(row)
+        .map_or(bytes.len(), |&(start, end)| (start + column).min(end))
+}
+
 pub fn run_x11(
     mut session: Session,
     menu: win31_linux::resource::Menu,
@@ -602,6 +625,8 @@ pub fn run_x11(
             EventMask::EXPOSURE
                 | EventMask::KEY_PRESS
                 | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::BUTTON_MOTION
                 | EventMask::STRUCTURE_NOTIFY,
         ),
     )?
@@ -622,13 +647,16 @@ pub fn run_x11(
     let mut query = String::new();
     let mut finding = false;
     let mut status = String::new();
+    let mut top_line = 0usize;
+    let mut drag_anchor = None;
     let draw = |w: u16,
                 h: u16,
                 session: &Session,
                 state: &State,
                 query: &str,
                 finding: bool,
-                status: &str|
+                status: &str,
+                top_line: usize|
      -> Result<()> {
         c.change_property8(
             PropMode::REPLACE,
@@ -678,7 +706,11 @@ pub fn run_x11(
         let rows = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
         let mut offset = 0usize;
         let mut row = 0usize;
-        for line in bytes.split(|b| *b == b'\n') {
+        for (line_number, line) in bytes.split(|b| *b == b'\n').enumerate() {
+            if line_number < top_line {
+                offset += line.len() + 1;
+                continue;
+            }
             if row >= rows {
                 break;
             }
@@ -730,7 +762,7 @@ pub fn run_x11(
     };
     if smoke {
         session.search("TWO", false, false)?;
-        draw(w, h, &session, &state, "", false, "")?;
+        draw(w, h, &session, &state, "", false, "", 0)?;
         let pic = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, w, h, u32::MAX)?
             .reply()?
@@ -747,7 +779,8 @@ pub fn run_x11(
         return Ok(());
     }
     loop {
-        draw(w, h, &session, &state, &query, finding, &status)?;
+        top_line = top_line.min(notepad_lines(&session.text()).len().saturating_sub(1));
+        draw(w, h, &session, &state, &query, finding, &status, top_line)?;
         match c.wait_for_event()? {
             Event::Expose(_) => {}
             Event::ConfigureNotify(e) => {
@@ -758,7 +791,44 @@ pub fn run_x11(
                 return Ok(())
             }
             Event::DestroyNotify(_) => return Ok(()),
-            Event::ButtonPress(e) => match state.click(e.event_x, e.event_y) {
+            Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
+                if !state.is_open() {
+                    let count = notepad_lines(&session.text()).len();
+                    let rows = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+                    top_line = if e.detail == 4 {
+                        top_line.saturating_sub(3)
+                    } else {
+                        (top_line + 3).min(count.saturating_sub(rows))
+                    };
+                }
+            }
+            Event::ButtonPress(e)
+                if e.detail == 1
+                    && !state.is_open()
+                    && e.event_y >= BAR_H as i16
+                    && e.event_y < h.saturating_sub(24) as i16 =>
+            {
+                let row = top_line + ((e.event_y - BAR_H as i16 - 5).max(0) / 16) as usize;
+                let col = ((e.event_x - 3).max(0) / 6) as usize;
+                let pos = notepad_hit(&session.text(), row, col);
+                let anchor = if e.state.contains(KeyButMask::SHIFT) {
+                    session.selection().0
+                } else {
+                    pos
+                };
+                drag_anchor = Some(anchor);
+                session.set_selection(anchor, pos);
+            }
+            Event::MotionNotify(e) if drag_anchor.is_some() => {
+                let row = top_line + ((e.event_y - BAR_H as i16 - 5).max(0) / 16) as usize;
+                let col = ((e.event_x - 3).max(0) / 6) as usize;
+                let pos = notepad_hit(&session.text(), row, col);
+                session.set_selection(drag_anchor.unwrap(), pos);
+            }
+            Event::ButtonRelease(e) if e.detail == 1 => {
+                drag_anchor = None;
+            }
+            Event::ButtonPress(e) if e.detail == 1 => match state.click(e.event_x, e.event_y) {
                 Action::Command(cmd) => match cmd.as_str() {
                     "M_NEW" => {
                         status = if session.new_doc() {
@@ -839,22 +909,98 @@ pub fn run_x11(
                     continue;
                 }
                 let (a, b) = session.selection();
-                let len = session.text().len();
+                let bytes = session.text();
+                let len = bytes.len();
+                let ctrl = e.state.contains(KeyButMask::CONTROL);
+                if ctrl {
+                    match key {
+                        0x61 | 0x41 => session.set_selection(0, len),
+                        0x66 | 0x46 => {
+                            finding = true;
+                            query.clear();
+                        }
+                        0x73 | 0x53 => {
+                            status = if let Some(path) = output {
+                                match session
+                                    .original_save("scratch.txt")
+                                    .and_then(|d| save_new(path, &d))
+                                {
+                                    Ok(()) => "Saved new file".into(),
+                                    Err(e) => {
+                                        host(|h| h.modified = true);
+                                        format!("Save: {e}")
+                                    }
+                                }
+                            } else {
+                                "Use --out to select a new file".into()
+                            };
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key {
                     0xff08 => {
                         if a == b && a > 0 {
-                            session.set_selection(a - 1, b)
+                            let start = if a >= 2 && &bytes[a - 2..a] == b"\r\n" {
+                                a - 2
+                            } else {
+                                a - 1
+                            };
+                            session.set_selection(start, b)
                         }
                         session.replace(b"");
                     }
                     0xffff => {
                         if a == b && b < len {
-                            session.set_selection(a, b + 1)
+                            let end = if bytes.get(b..b.saturating_add(2)) == Some(b"\r\n") {
+                                b + 2
+                            } else {
+                                b + 1
+                            };
+                            session.set_selection(a, end)
                         }
                         session.replace(b"");
                     }
-                    0xff51 => session.set_selection(a.saturating_sub(1), a.saturating_sub(1)),
-                    0xff53 => session.set_selection((b + 1).min(len), (b + 1).min(len)),
+                    0xff51 => {
+                        let pos = if a != b {
+                            a
+                        } else if a >= 2 && &bytes[a - 2..a] == b"\r\n" {
+                            a - 2
+                        } else {
+                            a.saturating_sub(1)
+                        };
+                        session.set_selection(pos, pos);
+                    }
+                    0xff53 => {
+                        let pos = if a != b {
+                            b
+                        } else if bytes.get(b..b.saturating_add(2)) == Some(b"\r\n") {
+                            b + 2
+                        } else {
+                            (b + 1).min(len)
+                        };
+                        session.set_selection(pos, pos);
+                    }
+                    0xff52 | 0xff54 | 0xff50 | 0xff57 | 0xff55 | 0xff56 => {
+                        let lines = notepad_lines(&bytes);
+                        let row = lines
+                            .iter()
+                            .rposition(|&(start, _)| start <= b)
+                            .unwrap_or(0);
+                        let (start, end) = lines[row];
+                        let column = b.saturating_sub(start);
+                        let page = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+                        let dest = match key {
+                            0xff50 => start,
+                            0xff57 => end,
+                            0xff52 => notepad_hit(&bytes, row.saturating_sub(1), column),
+                            0xff54 => notepad_hit(&bytes, (row + 1).min(lines.len() - 1), column),
+                            0xff55 => notepad_hit(&bytes, row.saturating_sub(page), column),
+                            _ => notepad_hit(&bytes, (row + page).min(lines.len() - 1), column),
+                        };
+                        session.set_selection(dest, dest);
+                    }
                     0xff0d => session.replace(b"\r\n"),
                     0xffc0 => {
                         if query.is_empty() {
@@ -870,6 +1016,20 @@ pub fn run_x11(
                     0xffc2 => session.date(),
                     32..=126 => session.replace(&[key as u8]),
                     _ => {}
+                }
+                let caret = session.selection().1;
+                let text = session.text();
+                let lines = notepad_lines(&text);
+                let row = lines
+                    .iter()
+                    .rposition(|&(start, _)| start <= caret)
+                    .unwrap_or(0);
+                let rows = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+                if row < top_line {
+                    top_line = row;
+                }
+                if row >= top_line + rows {
+                    top_line = row + 1 - rows;
                 }
             }
             _ => {}

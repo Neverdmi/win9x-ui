@@ -50,7 +50,7 @@ def main():
             assert args[1]=="rustc"
             assert Path(env["CARGO_TARGET_DIR"])==out/"cargo-target"
             assert "RUSTFLAGS" not in env and "CARGO_ENCODED_RUSTFLAGS" not in env
-            if b in ("one","two"):assert args[-3:-1]==["--","-C"] and args[-1].startswith("link-arg=")
+            if b in ("one","two"):assert args[-5:-3]==["--","-C"] and args[-3].startswith("link-arg=") and args[-2:]==["-C","link-arg=-lm"]
             else:assert "--" not in args
             if b in fail:raise subprocess.CalledProcessError(1,args)
             p=Path(env["CARGO_TARGET_DIR"])/"release"/b

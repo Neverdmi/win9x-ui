@@ -54,21 +54,28 @@ def outside(path,source):
         raise ValueError("private output must be outside both source tree and Git repository")
     return path
 def execute(args,env=None,plan=False):
-    print(json.dumps(args,ensure_ascii=False),flush=True)
-    if plan:return
+    if plan:
+        print(json.dumps(args,ensure_ascii=False),flush=True);return
     if args[0]!="cargo":
-        subprocess.run(args,cwd=REPO,env=env,check=True);return
+        # Original-input hashes are audit data, not user-facing progress.
+        # Retain the output on errors; leave real compiler diagnostics visible.
+        result=subprocess.run(args,cwd=REPO,env=env,stdout=subprocess.PIPE)
+        if result.returncode:
+            if result.stdout:sys.stderr.write(result.stdout.decode("utf8","replace"))
+            result.check_returncode()
+        return
     stop=threading.Event()
     started=time.monotonic()
     def heartbeat():
         while not stop.wait(10):
-            print(f"Cargo still running ({int(time.monotonic()-started)}s)...",flush=True)
+            print(f"  Compiling... ({int(time.monotonic()-started)}s)",flush=True)
     thread=threading.Thread(target=heartbeat,daemon=True)
     thread.start()
     try:subprocess.run(args,cwd=REPO,env=env,check=True)
     finally:
         stop.set()
         thread.join()
+
 def file_hash(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -182,9 +189,13 @@ def build_components(source,out,selected,plan=False,state=None,fingerprint=None,
         if prepare:
             execute([sys.executable,str(REPO/"tools"/f"prepare-{prepare}.py"),str(src),str(private)],plan=plan)
         for b in bins:
-            cmd=["cargo","rustc","--locked","--release","--no-default-features","--features",
+            cmd=["cargo","rustc","--quiet","--locked","--release","--no-default-features","--features",
                  ("x11" if feature=="x11" else f"x11,{feature}"),"--bin",b]
-            if obj:cmd.extend(["--","-C",f"link-arg={private/obj}"])
+            if obj:
+                # glibc searches libm left-to-right with --as-needed.
+                # Rust's earlier -lm may have been discarded before the
+                # original-code object, so explicitly append it after.
+                cmd.extend(["--","-C",f"link-arg={private/obj}","-C","link-arg=-lm"])
             execute(cmd,env,plan)
             target=out/"cargo-target"/"release"/b
             if plan:print("private binary:",target)

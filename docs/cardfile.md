@@ -42,3 +42,5 @@ and dialog resources. Synthetic test cards stay outside the Git repository.
 Current limitations: no full Win16 edit control semantics, no embedded
 pictures/OLE or DBCS, no dialling, printing, clipboard or full original
 dialog procedures; native text-only card management and searching are real.
+
+Resizing reflows body text and changes the visible list row count; list hit targets, card stack, navigation and modal inputs use current client dimensions. ICCCM minimum is 340×230. The current editor scrolls its visible body lines to keep the caret line visible.

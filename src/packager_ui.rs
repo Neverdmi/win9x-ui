@@ -25,6 +25,15 @@ pub struct Window {
 }
 impl Window {
     pub fn new(title: &str, size: (u16, u16), parent: Option<u32>) -> R<Self> {
+        Self::new_with_minimum(title, size, parent, None)
+    }
+    /// Modal resource dialogs are fixed; main windows may provide a usable minimum.
+    pub fn new_with_minimum(
+        title: &str,
+        size: (u16, u16),
+        parent: Option<u32>,
+        minimum: Option<(u16, u16)>,
+    ) -> R<Self> {
         let (conn, n) = x11rb::connect(None)?;
         let s = &conn.setup().roots[n];
         let (root, visual, cmap, ink, white) = (
@@ -110,6 +119,29 @@ impl Window {
         )?
         .check()?;
         conn.close_font(font)?.check()?;
+        if let Some((min_w, min_h)) = if parent.is_some() {
+            Some((w, h))
+        } else {
+            minimum
+        } {
+            let mut normal = [0u32; 18];
+            normal[0] = 1 << 4; // PMinSize
+            normal[5] = u32::from(min_w);
+            normal[6] = u32::from(min_h);
+            if parent.is_some() {
+                normal[0] |= 1 << 5; // PMaxSize
+                normal[7] = normal[5];
+                normal[8] = normal[6];
+            }
+            conn.change_property32(
+                PropMode::REPLACE,
+                xid,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &normal,
+            )?
+            .check()?;
+        }
         conn.map_window(xid)?.check()?;
         if parent.is_some()
             && conn.get_window_attributes(xid)?.reply()?.map_state == MapState::VIEWABLE

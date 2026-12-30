@@ -1,5 +1,7 @@
 //! Windows Write local native search/text-view component.
 //! Search and replacement are implemented as bounded Rust byte operations.
+#[path = "file_edit_viewport.rs"]
+mod viewport;
 use std::{error::Error, fs, io::Write, path::Path};
 use win31_linux::{
     abi::Defines,
@@ -410,6 +412,7 @@ impl Host {
         )?
         .check()?;
         c.close_font(font)?.check()?;
+        viewport::hints(&c, win, (530, 250), None)?;
         c.map_window(win)?.check()?;
         c.flush()?;
         Ok(Self {
@@ -474,51 +477,103 @@ impl Host {
         Ok(())
     }
     fn label(&self, x: i16, y: i16, b: &str, fg: u32) -> R<()> {
+        if x < 0 || y < 0 || x as u16 >= self.w || y as u16 >= self.h {
+            return Ok(());
+        }
         let bytes: Vec<u8> = b
             .chars()
-            .take(254)
+            .take(self.w.saturating_sub(x as u16) as usize / 6)
             .map(|c| {
-                if (32..=126).contains(&(c as u32)) {
+                if c.is_ascii() && !c.is_ascii_control() {
                     c as u8
                 } else {
                     b'?'
                 }
             })
             .collect();
-        let mut item = vec![bytes.len() as u8, 0];
-        item.extend(&bytes);
         self.c
             .change_gc(self.gc, &ChangeGCAux::new().foreground(fg))?;
-        self.c.poly_text8(self.win, self.gc, x, y, &item)?;
+        for (i, chunk) in bytes.chunks(250).enumerate() {
+            let mut item = vec![chunk.len() as u8, 0];
+            item.extend(chunk);
+            self.c
+                .poly_text8(self.win, self.gc, x + (i * 250 * 6) as i16, y, &item)?;
+        }
         Ok(())
     }
-    fn positions(&self) -> Vec<(usize, i16, i16)> {
-        let mut col = 0usize;
-        let mut line = 0usize;
-        let max = ((self.w.saturating_sub(40)) / 6).max(1) as usize;
-        let mut result = Vec::new();
-        for (i, &ch) in self.text.iter().enumerate() {
-            if ch == b'\r' {
-                continue;
-            }
-            if ch == b'\n' || ch == 0xb || ch == 0xc {
-                line += 1;
-                col = 0;
-                continue;
-            }
-            if col >= max {
+    // Shared wrapped line map keeps rendering, pointer hit testing, cursor
+    // navigation and scrolling consistent after a resize.
+    fn layout(&self) -> Vec<(usize, usize)> {
+        let max = (self.w.saturating_sub(40) / 6).max(1) as usize;
+        let (mut line, mut col) = (0usize, 0usize);
+        let mut layout = Vec::with_capacity(self.text.len() + 1);
+        for &ch in &self.text {
+            if col >= max && !matches!(ch, b'\r' | b'\n' | 0xb | 0xc) {
                 line += 1;
                 col = 0;
             }
-            if line >= self.scroll && line - self.scroll < 1000 {
-                let y = 43 + ((line - self.scroll) as i16) * 14;
-                if y < self.h as i16 - 32 {
-                    result.push((i, 20 + (col as i16) * 6, y));
+            layout.push((line, col));
+            match ch {
+                b'\r' => {}
+                b'\n' | 0xb | 0xc => {
+                    line += 1;
+                    col = 0;
                 }
+                b'\t' => col += 4 - col % 4,
+                _ => col += 1,
             }
-            col += if ch == b'\t' { 4 - col % 4 } else { 1 };
         }
-        result
+        if col >= max {
+            line += 1;
+            col = 0;
+        }
+        layout.push((line, col));
+        layout
+    }
+    fn rows(&self) -> usize {
+        (self.h.saturating_sub(75) / 14).max(1) as usize
+    }
+    fn max_scroll(&self) -> usize {
+        self.layout()
+            .last()
+            .map(|v| v.0 + 1)
+            .unwrap_or(1)
+            .saturating_sub(self.rows())
+    }
+    fn ensure_cursor(&mut self) {
+        let layout = self.layout();
+        let row = layout[self.cursor.min(self.text.len())].0;
+        let rows = self.rows();
+        self.scroll = self.scroll.min(
+            layout
+                .last()
+                .unwrap()
+                .0
+                .saturating_add(1)
+                .saturating_sub(rows),
+        );
+        if row < self.scroll {
+            self.scroll = row;
+        }
+        if row >= self.scroll + rows {
+            self.scroll = row + 1 - rows;
+        }
+    }
+    fn positions(&self) -> Vec<(usize, i16, i16)> {
+        self.layout()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (r, c))| {
+                if r >= self.scroll && r - self.scroll < self.rows() {
+                    let x = 20 + 6 * c as i16;
+                    let y = 43 + 14 * (r - self.scroll) as i16;
+                    if x >= 0 && x as u16 + 1 < self.w && y as u16 + 3 < self.h.saturating_sub(20) {
+                        return Some((i, x, y));
+                    }
+                }
+                None
+            })
+            .collect()
     }
     fn active_dialog(&self) -> &Dialog {
         if self.replacing {
@@ -530,7 +585,7 @@ impl Host {
     fn dialog_pos(&self, r: &dialog::DluRect) -> Rect {
         Rect {
             x: ((self.w.saturating_sub(self.active_dialog().rect.w * 2)) / 2) as i16 + r.x * 2,
-            y: 65 + r.y * 2,
+            y: (self.h.saturating_sub(self.active_dialog().rect.h * 2) / 2) as i16 + r.y * 2,
             w: r.w * 2,
             h: r.h * 2,
         }
@@ -546,32 +601,35 @@ impl Host {
             self.white,
         )?;
         for (i, x, y) in self.positions() {
-            let b = self.text[i];
-            let selected = self.selection.is_some_and(|(a, z)| i >= a && i < z);
-            if selected {
-                self.rect(
-                    Rect {
+            if let Some(&b) = self.text.get(i) {
+                if !matches!(b, b'\r' | b'\n' | 0xb | 0xc) {
+                    let selected = self.selection.is_some_and(|(a, z)| i >= a && i < z);
+                    if selected {
+                        self.rect(
+                            Rect {
+                                x,
+                                y: y - 11,
+                                w: 6,
+                                h: 14,
+                            },
+                            self.blue,
+                        )?;
+                    }
+                    let ch = if b == b'\t' {
+                        ' '
+                    } else if (32..=126).contains(&b) {
+                        b as char
+                    } else {
+                        '?'
+                    };
+                    self.label(
                         x,
-                        y: y - 11,
-                        w: 6,
-                        h: 14,
-                    },
-                    self.blue,
-                )?;
+                        y,
+                        &ch.to_string(),
+                        if selected { self.white } else { self.black },
+                    )?;
+                }
             }
-            let ch = if b == b'\t' {
-                ' '
-            } else if (32..=126).contains(&b) {
-                b as char
-            } else {
-                '?'
-            };
-            self.label(
-                x,
-                y,
-                &ch.to_string(),
-                if selected { self.white } else { self.black },
-            )?;
             if i == self.cursor && !self.show_find {
                 self.rect(
                     Rect {
@@ -634,11 +692,16 @@ impl Host {
                     self.label(
                         r.x + 3,
                         r.y + 14,
-                        &String::from_utf8_lossy(if c.id == "idiChangeTo" {
-                            &self.repl_text
-                        } else {
-                            &self.pattern
-                        }),
+                        &{
+                            let raw = if c.id == "idiChangeTo" {
+                                &self.repl_text
+                            } else {
+                                &self.pattern
+                            };
+                            let cols = (r.w.saturating_sub(6) / 6) as usize;
+                            String::from_utf8_lossy(&raw[raw.len().saturating_sub(cols)..])
+                                .into_owned()
+                        },
                         self.black,
                     )?;
                 } else if c.style.contains("BS_CHECKBOX") {
@@ -676,11 +739,8 @@ impl Host {
         self.selection = find(&self.text, &self.pattern, start, self.case, self.whole)?;
         if let Some((a, b)) = self.selection {
             self.cursor = a;
-            self.scroll = self.text[..a]
-                .iter()
-                .filter(|&&x| x == b'\n' || x == 0x0b || x == 0x0c)
-                .count()
-                .saturating_sub(3);
+            self.scroll = self.layout()[a].0.saturating_sub(3);
+            self.ensure_cursor();
             self.status = format!("Original Write search: {a}..{b}");
             println!("WRITE_NATIVE_ORIGINAL_MATCH {a} {b}");
         } else {
@@ -785,11 +845,12 @@ impl Host {
             }
         } else if let Action::Command(c) = self.state.click(x, y) {
             return self.command(&c);
-        } else if !self.state.is_open() && y > 28 {
+        } else if !self.state.is_open() && y >= 32 && y < (self.h.saturating_sub(20)) as i16 {
             if let Some((i, _, _)) = self
                 .positions()
                 .into_iter()
-                .find(|(_, a, b)| x >= *a && x < *a + 6 && y >= *b - 11 && y < *b + 3)
+                .filter(|(_, _, b)| y >= *b - 11 && y < *b + 3)
+                .min_by_key(|(_, a, _)| (*a as i32 - x as i32).abs())
             {
                 self.cursor = i;
                 self.selection = None;
@@ -847,6 +908,33 @@ impl Host {
                 match k {
                     0xff51 => self.cursor = self.cursor.saturating_sub(1),
                     0xff53 => self.cursor = (self.cursor + 1).min(self.text.len()),
+                    0xff52 | 0xff54 | 0xff50 | 0xff57 | 0xff55 | 0xff56 => {
+                        let layout = self.layout();
+                        let (row, col) = layout[self.cursor];
+                        let end = layout.last().unwrap().0;
+                        let target = match k {
+                            0xff52 => row.saturating_sub(1),
+                            0xff54 => (row + 1).min(end),
+                            0xff55 => row.saturating_sub(self.rows()),
+                            0xff56 => (row + self.rows()).min(end),
+                            _ => row,
+                        };
+                        self.cursor = layout
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| v.0 == target)
+                            .min_by_key(|(_, v)| {
+                                if k == 0xff50 {
+                                    v.1
+                                } else if k == 0xff57 {
+                                    usize::MAX - v.1
+                                } else {
+                                    v.1.abs_diff(col)
+                                }
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(self.cursor);
+                    }
                     0xff08 if self.cursor > 0 => {
                         self.cursor -= 1;
                         self.text.remove(self.cursor);
@@ -890,8 +978,15 @@ impl Host {
             match self.c.wait_for_event()? {
                 Event::Expose(e) if e.count == 0 => self.draw()?,
                 Event::ConfigureNotify(e) if e.window == self.win => {
+                    let old = self
+                        .layout()
+                        .iter()
+                        .position(|v| v.0 >= self.scroll)
+                        .unwrap_or(self.text.len());
                     self.w = e.width;
                     self.h = e.height;
+                    self.scroll = self.layout()[old].0.min(self.max_scroll());
+                    self.ensure_cursor();
                     self.draw()?;
                 }
                 Event::ButtonPress(e) if e.detail == 1 => {
@@ -904,7 +999,7 @@ impl Host {
                     if e.detail == 4 {
                         self.scroll = self.scroll.saturating_sub(3);
                     } else {
-                        self.scroll = (self.scroll + 3).min(self.text.len());
+                        self.scroll = (self.scroll + 3).min(self.max_scroll());
                     }
                     self.draw()?;
                 }
@@ -912,6 +1007,7 @@ impl Host {
                     if !self.key(e)? {
                         break;
                     }
+                    self.ensure_cursor();
                     self.draw()?;
                 }
                 Event::ClientMessage(e)

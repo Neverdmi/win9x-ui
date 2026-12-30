@@ -1,6 +1,8 @@
 //! X11 Cardfile text view, with original native sorted index and search.
 #[path = "../cardfile_host.rs"]
 mod cardfile_host;
+#[path = "../classic_resize_hints.rs"]
+mod size_hints;
 use cardfile_host::{self as cf, Cardfile};
 use std::{error::Error, path::PathBuf};
 use win31_linux::{
@@ -17,6 +19,8 @@ type R<T> = Result<T, Box<dyn Error>>;
 const W: i32 = 460;
 const H: i32 = 330;
 const TOP: i32 = 26;
+const MIN_W: u16 = 340;
+const MIN_H: u16 = 230;
 #[derive(Clone, Copy)]
 struct Rect(i32, i32, i32, i32);
 impl Rect {
@@ -40,6 +44,8 @@ struct App {
     muted: u32,
     protocol: u32,
     delete: u32,
+    width: i32,
+    height: i32,
     captions: std::collections::BTreeMap<Mode, String>,
 }
 impl App {
@@ -105,6 +111,7 @@ impl App {
                 .background(grey),
         )?
         .check()?;
+        size_hints::set(&conn, win, (MIN_W, MIN_H), (4096, 4096))?;
         conn.map_window(win)?.check()?;
         conn.flush()?;
         Ok(Self {
@@ -118,8 +125,19 @@ impl App {
             muted,
             protocol,
             delete,
+            width: W,
+            height: H,
             captions,
         })
+    }
+    fn list_rows(&self) -> usize {
+        ((self.height - 82) / 17).max(1) as usize
+    }
+    fn list_start(&self, selected: usize) -> usize {
+        selected.saturating_sub(self.list_rows().saturating_sub(1))
+    }
+    fn card_bottom(&self) -> i32 {
+        (self.height - 54).max(106)
     }
     fn fill(&self, r: Rect, p: u32) -> R<()> {
         self.conn
@@ -147,7 +165,7 @@ impl App {
         Ok(())
     }
     fn menu(&self, m: &State) -> R<()> {
-        self.fill(Rect(0, 0, W, TOP), self.grey)?;
+        self.fill(Rect(0, 0, self.width, TOP), self.grey)?;
         for row in m.bars() {
             self.text(row.area.x as i32 + 7, 18, &row.label, self.black, self.grey)?;
         }
@@ -187,14 +205,19 @@ impl App {
         input: &Option<(Mode, String)>,
         status: &str,
     ) -> R<()> {
-        self.fill(Rect(0, 0, W, H), self.grey)?;
+        self.fill(Rect(0, 0, self.width, self.height), self.grey)?;
         let entries = c.entries();
         let n = entries.len();
         if list {
-            self.fill(Rect(12, 40, W - 12, H - 40), self.white)?;
-            self.outline(Rect(12, 40, W - 12, H - 40), self.black)?;
-            let start = c.selected_index().saturating_sub(13);
-            for (i, entry) in entries.iter().enumerate().skip(start).take(14) {
+            self.fill(Rect(12, 40, self.width - 12, self.height - 40), self.white)?;
+            self.outline(Rect(12, 40, self.width - 12, self.height - 40), self.black)?;
+            let start = self.list_start(c.selected_index());
+            for (i, entry) in entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(self.list_rows())
+            {
                 let y = 42 + (i - start) as i32 * 17;
                 let selected = i == c.selected_index();
                 let (bg, fg) = if selected {
@@ -202,7 +225,7 @@ impl App {
                 } else {
                     (self.white, self.black)
                 };
-                self.fill(Rect(13, y, W - 13, y + 17), bg)?;
+                self.fill(Rect(13, y, self.width - 13, y + 17), bg)?;
                 self.text(18, y + 13, &entry.title, fg, bg)?;
             }
         } else if let Some(e) = c.current() {
@@ -211,53 +234,93 @@ impl App {
             let behind = (n - 1).min(4);
             for j in (1..=behind).rev() {
                 let off = j as i32 * 7;
-                let r = Rect(24 + off, 61 - off, W - 44 + off, 276 - off);
+                let r = Rect(
+                    24 + off,
+                    61 - off,
+                    self.width - 44 + off,
+                    self.card_bottom() - off,
+                );
                 self.fill(r, self.white)?;
                 self.outline(r, self.black)?;
             }
-            self.fill(Rect(24, 61, W - 44, 276), self.white)?;
-            self.outline(Rect(24, 61, W - 44, 276), self.black)?;
-            self.fill(Rect(25, 62, W - 45, 85), self.blue)?;
-            self.text(31, 78, &e.title, self.white, self.blue)?;
+            self.fill(
+                Rect(24, 61, self.width - 44, self.card_bottom()),
+                self.white,
+            )?;
+            self.outline(
+                Rect(24, 61, self.width - 44, self.card_bottom()),
+                self.black,
+            )?;
+            self.fill(Rect(25, 62, self.width - 45, 85), self.blue)?;
+            let title: String = e
+                .title
+                .chars()
+                .take(((self.width - 82) / 6).max(1) as usize)
+                .collect();
+            self.text(31, 78, &title, self.white, self.blue)?;
             let (lo, hi) = c.selection();
-            let mut line = 0i32;
-            let mut col = 0i32;
+            let columns = ((self.width - 88) / 6).max(1) as usize;
+            let visible_rows = ((self.card_bottom() - 105) / 12 + 1).max(1) as usize;
+            let mut glyphs = Vec::new();
+            let mut line = 0usize;
+            let mut col = 0usize;
+            let mut caret_line = 0usize;
             for (i, ch) in e.body.chars().enumerate() {
                 if ch == '\r' {
                     continue;
                 }
-                if ch == '\n' || col >= 61 {
+                if ch == '\n' || col >= columns {
                     line += 1;
                     col = 0;
-                    if line >= 14 {
-                        break;
-                    }
-                    if ch == '\n' {
-                        continue;
-                    }
                 }
+                if i <= usize::from(hi) {
+                    caret_line = line;
+                }
+                if ch == '\n' {
+                    continue;
+                }
+                glyphs.push((i, ch, line, col));
+                col += 1;
+            }
+            let start = caret_line.saturating_sub(visible_rows.saturating_sub(1));
+            for (i, ch, line, col) in glyphs
+                .into_iter()
+                .filter(|g| (start..start + visible_rows).contains(&g.2))
+            {
                 let selected = (i as u16) >= lo && (i as u16) < hi;
                 let (bg, fg) = if selected {
                     (self.blue, self.white)
                 } else {
                     (self.white, self.black)
                 };
-                self.text(32 + col * 6, 100 + line * 12, &ch.to_string(), fg, bg)?;
-                col += 1;
+                self.text(
+                    32 + col as i32 * 6,
+                    100 + (line - start) as i32 * 12,
+                    &ch.to_string(),
+                    fg,
+                    bg,
+                )?;
             }
         } else {
             self.text(24, 90, "No card. Add a card (F7).", self.black, self.grey)?;
         }
-        self.text(15, H - 24, "<", self.black, self.grey)?;
-        self.text(W - 20, H - 24, ">", self.black, self.grey)?;
+        self.text(15, self.height - 24, "<", self.black, self.grey)?;
+        self.text(
+            self.width - 20,
+            self.height - 24,
+            ">",
+            self.black,
+            self.grey,
+        )?;
         let info = if n == 0 {
             "0 Cards".to_string()
         } else {
             format!("{} / {} Cards", c.selected_index() + 1, n)
         };
-        self.text(40, H - 24, &info, self.black, self.grey)?;
+        self.text(40, self.height - 24, &info, self.black, self.grey)?;
         if let Some((mode, q)) = input {
-            let r = Rect(45, 116, W - 45, 186);
+            let y = (self.height - 70) / 2 - 14;
+            let r = Rect(45, y, self.width - 45, y + 70);
             self.fill(r, self.grey)?;
             self.outline(r, self.black)?;
             self.text(
@@ -271,7 +334,10 @@ impl App {
                 self.grey,
             )?;
             self.fill(Rect(r.0 + 8, r.1 + 23, r.2 - 8, r.1 + 45), self.white)?;
-            self.text(r.0 + 12, r.1 + 38, q, self.black, self.white)?;
+            let capacity = ((r.2 - r.0 - 24) / 6).max(1) as usize;
+            let start = q.chars().count().saturating_sub(capacity);
+            let shown: String = q.chars().skip(start).collect();
+            self.text(r.0 + 12, r.1 + 38, &shown, self.black, self.white)?;
             self.text(
                 r.0 + 8,
                 r.3 - 7,
@@ -280,7 +346,7 @@ impl App {
                 self.grey,
             )?;
         }
-        self.text(12, H - 7, status, self.black, self.grey)?;
+        self.text(12, self.height - 7, status, self.black, self.grey)?;
         self.menu(m)?;
         self.conn.flush()?;
         Ok(())
@@ -449,7 +515,7 @@ fn main() -> R<()> {
         c.add("Apple", "First alpha")?;
         c.add("Mango", "Other card")?;
     }
-    let app = App::new(captions)?;
+    let mut app = App::new(captions)?;
     let mut list = false;
     let mut input = None;
     let mut status = String::new();
@@ -473,6 +539,11 @@ fn main() -> R<()> {
     loop {
         match app.conn.wait_for_event()? {
             Event::Expose(e) if e.count == 0 => app.draw(&c, &menu, list, &input, &status)?,
+            Event::ConfigureNotify(e) if e.window == app.win => {
+                app.width = i32::from(e.width).clamp(1, 4096);
+                app.height = i32::from(e.height).clamp(1, 4096);
+                app.draw(&c, &menu, list, &input, &status)?;
+            }
             Event::ButtonPress(e) if e.detail == 1 => {
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 if menu.is_open() || y < TOP {
@@ -526,16 +597,24 @@ fn main() -> R<()> {
                             }
                         }
                     }
-                } else if input.is_none() && list && (42..280).contains(&y) {
-                    let start = c.selected_index().saturating_sub(13);
+                } else if input.is_none()
+                    && list
+                    && (42..42 + (app.list_rows() as i32) * 17).contains(&y)
+                    && (12..app.width - 12).contains(&x)
+                {
+                    let start = app.list_start(c.selected_index());
                     c.select(start + ((y - 42) / 17) as usize);
-                } else if input.is_none() && y > H - 40 {
+                } else if input.is_none() && y > app.height - 40 {
                     if x < 30 {
                         step(&mut c, -1);
-                    } else if x > W - 30 {
+                    } else if x > app.width - 30 {
                         step(&mut c, 1);
                     }
-                } else if input.is_none() && !list && (85..276).contains(&y) {
+                } else if input.is_none()
+                    && !list
+                    && (85..app.card_bottom()).contains(&y)
+                    && (24..app.width - 44).contains(&x)
+                {
                     c.caret_end();
                 }
                 app.draw(&c, &menu, list, &input, &status)?;

@@ -10,3 +10,5 @@ python3 tools/prepare-sysedit-test.py local-original/apps/sysedit target/release
 ```
 
 Full original multi-document, printing, and configuration-file management are not implemented.
+
+The scratch editor adapts its row/column viewport and mouse caret to client resize; cursor keys and Page Up/Down use the new dimensions. Find remains a fixed-size dialog.

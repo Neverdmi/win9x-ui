@@ -1,5 +1,7 @@
 use x11rb::protocol::xproto::ConnectionExt;
 // Local, inert Packager metadata editor. No command execution or OLE activation.
+#[path = "resize_menu_min.rs"]
+mod resize_menu_min;
 #[path = "packager_ui.rs"]
 mod ui;
 use std::path::Path;
@@ -221,7 +223,13 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
     )?);
     let mut label = String::from("Scratch package");
     let mut command = String::from("inert preview");
-    let w = Window::new("Object Packager - inert local metadata", (640, 360), None)?;
+    let min = resize_menu_min::minimum_with_menus(&menu, (330, 180));
+    let mut w = Window::new_with_minimum(
+        "Object Packager - inert local metadata",
+        (640u16.max(min.0), 360u16.max(min.1)),
+        None,
+        Some(min),
+    )?;
     loop {
         w.clear()?;
         let width = w.w;
@@ -235,7 +243,7 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
                     x,
                     y: 30,
                     w: half.saturating_sub(8),
-                    h: w.h.saturating_sub(50),
+                    h: w.h.saturating_sub(64),
                 },
                 w.white,
             )?;
@@ -244,21 +252,35 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
                     x,
                     y: 30,
                     w: half.saturating_sub(8),
-                    h: w.h.saturating_sub(50),
+                    h: w.h.saturating_sub(64),
                 },
                 w.ink,
             )?;
             w.text(x + 8, 48, title, w.ink, 40)?;
-            w.text(x + 8, 74, text, w.ink, half.saturating_sub(24) as usize / 6)?;
+            let cols = usize::from(half.saturating_sub(24) / 6).max(1);
+            let rows = usize::from(w.h.saturating_sub(110) / 16).max(1);
+            for (row, chunk) in text.as_bytes().chunks(cols).take(rows).enumerate() {
+                w.text(
+                    x + 8,
+                    74 + row as i16 * 16,
+                    &String::from_utf8_lossy(chunk),
+                    w.ink,
+                    cols,
+                )?;
+            }
         }
         let bytes = native_command(&command)?;
         w.text(
             8,
+            w.h.saturating_sub(21) as i16,
+            &format!("Inert command data: {} bytes.", bytes.len()),
+            w.ink,
+            95,
+        )?;
+        w.text(
+            8,
             w.h.saturating_sub(6) as i16,
-            &format!(
-                "Inert command data: {} bytes. No execution or external objects.",
-                bytes.len()
-            ),
+            "No execution or external objects.",
             w.ink,
             95,
         )?;
@@ -269,6 +291,10 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
             break;
         }
         match w.conn.wait_for_event()? {
+            Event::ConfigureNotify(e) if e.window == w.xid => {
+                w.w = e.width;
+                w.h = e.height;
+            }
             Event::ButtonPress(e) if e.detail == 1 => match menu.click(e.event_x, e.event_y) {
                 Action::Command(c) => match c.as_str() {
                     "IDM_LABEL" => {

@@ -1,4 +1,6 @@
 //! Native Rust analog clock. Geometry and title remain resource-driven.
+#[path = "classic_resize_hints.rs"]
+mod size_hints;
 use std::error::Error;
 use std::path::Path;
 use x11rb::COPY_DEPTH_FROM_PARENT;
@@ -243,6 +245,7 @@ pub fn run(table: &[Point], title: &str, smoke: bool) -> Result<()> {
     .check()?;
     c.create_gc(gc, win, &CreateGCAux::new().foreground(pix(Ink::Black)))?
         .check()?;
+    size_hints::set(&c, win, (64, 64), (4096, 4096))?;
     c.map_window(win)?.check()?;
     let paint = |w: u16, h: u16, t: (u8, u8, u8)| -> Result<Vec<Draw>> {
         let ops = render(table, w, h, screen.width_in_pixels, t.0, t.1, t.2)?;
@@ -353,9 +356,9 @@ pub fn run(table: &[Point], title: &str, smoke: bool) -> Result<()> {
         while let Some(ev) = c.poll_for_event()? {
             match ev {
                 Event::Expose(_) => redraw = true,
-                Event::ConfigureNotify(e) => {
-                    w = e.width.max(64);
-                    h = e.height.max(64);
+                Event::ConfigureNotify(e) if e.window == win => {
+                    w = e.width.clamp(64, 4096);
+                    h = e.height.clamp(64, 4096);
                     redraw = true
                 }
                 Event::ClientMessage(e)

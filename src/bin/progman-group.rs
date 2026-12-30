@@ -228,6 +228,53 @@ fn nearest_item(items: &[pm::ItemInfo], (dx, dy): (i32, i32)) -> Option<u16> {
         .map(|(_, id)| id)
 }
 
+const SCROLLBAR: i32 = 15;
+fn content_bottom(group: &GroupLayout) -> i32 {
+    group
+        .positions()
+        .iter()
+        .map(|i| i.icon.bottom.max(i.title_rect.bottom) + 4)
+        .max()
+        .unwrap_or(0)
+}
+fn scroll_limit(group: &GroupLayout, size: (i32, i32), top: i32) -> i32 {
+    (content_bottom(group) - (size.1 - top).max(1)).max(0)
+}
+fn relayout(
+    file: &GroupFile,
+    base: Metrics,
+    size: (i32, i32),
+    top: i32,
+    selected: Option<u16>,
+) -> R<GroupLayout> {
+    let mut metrics = Metrics {
+        width: size.0.clamp(100, 4096),
+        height: (size.1 - top).clamp(100, 4096),
+        ..base
+    };
+    let mut group = GroupLayout::from_file(file, metrics)?;
+    if scroll_limit(&group, size, top) > 0 {
+        metrics.width = (size.0 - SCROLLBAR).clamp(100, 4096);
+        group = GroupLayout::from_file(file, metrics)?;
+    }
+    if let Some(id) = selected {
+        group.select(id)?;
+    }
+    Ok(group)
+}
+fn reveal_selected(group: &GroupLayout, size: (i32, i32), top: i32, scroll: &mut i32) {
+    if let Some(item) = group.positions().first() {
+        let height = (size.1 - top).max(1);
+        if item.icon.top < *scroll {
+            *scroll = item.icon.top;
+        }
+        if item.title_rect.bottom > *scroll + height {
+            *scroll = item.title_rect.bottom - height;
+        }
+        *scroll = (*scroll).clamp(0, scroll_limit(group, size, top));
+    }
+}
+
 fn gui(
     file: GroupFile,
     icon: IconImage,
@@ -318,70 +365,135 @@ fn gui(
             .background(white),
     )?
     .check()?;
+    let normal = conn.intern_atom(false, b"WM_NORMAL_HINTS")?.reply()?.atom;
+    let size_hints = conn.intern_atom(false, b"WM_SIZE_HINTS")?.reply()?.atom;
+    let mut hints = [0u32; 18];
+    hints[0] = 1 << 4; // PMinSize
+    let menu_extent = menu
+        .as_ref()
+        .map(|m| m.state.minimum_extent())
+        .unwrap_or((0, 0));
+    hints[5] = u32::from(menu_extent.0).max(220);
+    hints[6] = u32::from(menu_extent.1).max((group_y + 100) as u32);
+    conn.change_property32(PropMode::REPLACE, win, normal, size_hints, &hints)?
+        .check()?;
     conn.map_window(win)?.check()?;
     conn.flush()?;
     let mut colors = BTreeMap::new();
     let mut size = (metrics.width, metrics.height + group_y);
-    let mut redraw = |group: &GroupLayout, size: (i32, i32), menu: Option<&MenuHost>| -> R<()> {
-        paint(&conn, win, gc, white, Rect::new(0, 0, size.0, size.1))?;
-        for (index, item) in group.positions().iter().enumerate().rev() {
-            let viewport = Rect::new(0, group_y, size.0, size.1);
-            let icon_rect = shift_y(item.icon, group_y);
-            let title_rect = shift_y(item.title_rect, group_y);
-            if icon_rect.intersection(viewport).is_none()
-                && title_rect.intersection(viewport).is_none()
-            {
-                continue;
-            }
-            raster(
-                &conn,
-                win,
-                gc,
-                screen.default_colormap,
-                icons.get(&item.id).unwrap_or(&icon),
-                icon_rect,
-                &mut colors,
-            )?;
-            let chosen = index == 0;
-            let bg = if chosen { blue } else { white };
-            let fg = if chosen { white } else { black };
-            paint(&conn, win, gc, bg, title_rect)?;
-            conn.change_gc(gc, &ChangeGCAux::new().background(bg))?;
-            let max = ((metrics.cell_w - 2 * metrics.padding) / metrics.glyph_w).max(1) as usize;
-            for (line, s) in pm::title_lines(&item.name, max, metrics.wrap)
-                .iter()
-                .enumerate()
-            {
-                let width = s.chars().count() as i32 * metrics.glyph_w;
-                label(
+    let mut scroll = 0i32;
+    let mut redraw =
+        |group: &GroupLayout, size: (i32, i32), menu: Option<&MenuHost>, scroll: i32| -> R<()> {
+            paint(&conn, win, gc, white, Rect::new(0, 0, size.0, size.1))?;
+            let limit = scroll_limit(group, size, group_y);
+            let viewport = Rect::new(
+                0,
+                group_y,
+                if limit > 0 {
+                    size.0 - SCROLLBAR
+                } else {
+                    size.0
+                },
+                size.1,
+            );
+            conn.set_clip_rectangles(ClipOrdering::UNSORTED, gc, 0, 0, &[xrect(viewport)])?;
+            for (index, item) in group.positions().iter().enumerate().rev() {
+                let icon_rect = shift_y(item.icon, group_y - scroll);
+                let title_rect = shift_y(item.title_rect, group_y - scroll);
+                if icon_rect.intersection(viewport).is_none()
+                    && title_rect.intersection(viewport).is_none()
+                {
+                    continue;
+                }
+                raster(
                     &conn,
                     win,
                     gc,
-                    fg,
-                    title_rect.left + (title_rect.width() - width) / 2,
-                    title_rect.top
-                        + metrics.border
-                        + i32::from(fm.font_ascent)
-                        + line as i32 * metrics.line_h,
-                    s,
+                    screen.default_colormap,
+                    icons.get(&item.id).unwrap_or(&icon),
+                    icon_rect,
+                    &mut colors,
+                )?;
+                let chosen = index == 0;
+                let bg = if chosen { blue } else { white };
+                let fg = if chosen { white } else { black };
+                paint(&conn, win, gc, bg, title_rect)?;
+                conn.change_gc(gc, &ChangeGCAux::new().background(bg))?;
+                let max =
+                    ((metrics.cell_w - 2 * metrics.padding) / metrics.glyph_w).max(1) as usize;
+                for (line, s) in pm::title_lines(&item.name, max, metrics.wrap)
+                    .iter()
+                    .enumerate()
+                {
+                    let width = s.chars().count() as i32 * metrics.glyph_w;
+                    label(
+                        &conn,
+                        win,
+                        gc,
+                        fg,
+                        title_rect.left + (title_rect.width() - width) / 2,
+                        title_rect.top
+                            + metrics.border
+                            + i32::from(fm.font_ascent)
+                            + line as i32 * metrics.line_h,
+                        s,
+                    )?;
+                }
+            }
+            conn.change_gc(gc, &ChangeGCAux::new().clip_mask(0u32))?;
+            if limit > 0 {
+                let x = size.0 - SCROLLBAR;
+                let height = (size.1 - group_y).max(1);
+                let thumb = ((height as i64 * height as i64) / i64::from(height + limit))
+                    .clamp(12i64.min(i64::from(height)), i64::from(height))
+                    as i32;
+                let y = group_y
+                    + (i64::from(height - thumb) * i64::from(scroll) / i64::from(limit)) as i32;
+                paint(&conn, win, gc, grey, Rect::new(x, group_y, size.0, size.1))?;
+                paint(
+                    &conn,
+                    win,
+                    gc,
+                    disabled,
+                    Rect::new(x, group_y, x + 1, size.1),
+                )?;
+                paint(
+                    &conn,
+                    win,
+                    gc,
+                    white,
+                    Rect::new(x + 2, y, x + SCROLLBAR - 1, y + thumb),
+                )?;
+                paint(
+                    &conn,
+                    win,
+                    gc,
+                    grey,
+                    Rect::new(x + 3, y + 1, x + SCROLLBAR - 2, y + thumb - 1),
+                )?;
+                paint(
+                    &conn,
+                    win,
+                    gc,
+                    black,
+                    Rect::new(x + 2, y + thumb - 1, x + SCROLLBAR - 1, y + thumb),
                 )?;
             }
-        }
-        if let Some(menu) = menu {
-            draw_menu(
-                &conn,
-                win,
-                gc,
-                menu,
-                size.0,
-                (black, grey, disabled, blue, white),
-                &file.title,
-            )?;
-        }
-        conn.flush()?;
-        Ok(())
-    };
-    redraw(&group, size, menu.as_ref())?;
+            if let Some(menu) = menu {
+                draw_menu(
+                    &conn,
+                    win,
+                    gc,
+                    menu,
+                    size.0,
+                    (black, grey, disabled, blue, white),
+                    &file.title,
+                )?;
+            }
+            conn.flush()?;
+            Ok(())
+        };
+    redraw(&group, size, menu.as_ref(), scroll)?;
     if smoke {
         let order = group.positions();
         if let Some(last) = order.last() {
@@ -393,7 +505,7 @@ fn gui(
             group.select(selected)?;
             assert_eq!(group.positions()[0].id, selected);
         }
-        redraw(&group, size, menu.as_ref())?;
+        redraw(&group, size, menu.as_ref(), scroll)?;
         let g = conn.get_geometry(win)?.reply()?;
         println!(
             "ORIGINAL_PROGMAN_X11_GROUP_OK items={} geometry={}x{} icon={}x{} custom_icons={}",
@@ -410,10 +522,31 @@ fn gui(
     let mut last_click: Option<(u16, u32)> = None;
     loop {
         match conn.wait_for_event()? {
-            Event::Expose(e) if e.count == 0 => redraw(&group, size, menu.as_ref())?,
+            Event::Expose(e) if e.count == 0 => redraw(&group, size, menu.as_ref(), scroll)?,
             Event::ConfigureNotify(e) => {
-                size = (e.width as i32, e.height as i32);
-                redraw(&group, size, menu.as_ref())?;
+                let new_size = (e.width as i32, e.height as i32);
+                if size != new_size {
+                    let selected = group.positions().first().map(|i| i.id);
+                    size = new_size;
+                    group = relayout(&file, metrics, size, group_y, selected)?;
+                    scroll = scroll.clamp(0, scroll_limit(&group, size, group_y));
+                    reveal_selected(&group, size, group_y, &mut scroll);
+                    last_click = None;
+                    redraw(&group, size, menu.as_ref(), scroll)?;
+                }
+            }
+            Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
+                if i32::from(e.event_y) >= group_y
+                    && !menu.as_ref().is_some_and(|m| m.state.is_open())
+                {
+                    let delta = if e.detail == 4 {
+                        -metrics.cell_h
+                    } else {
+                        metrics.cell_h
+                    };
+                    scroll = (scroll + delta).clamp(0, scroll_limit(&group, size, group_y));
+                    redraw(&group, size, menu.as_ref(), scroll)?;
+                }
             }
             Event::ButtonPress(e) if e.detail == 1 => {
                 if let Some(m) = menu.as_mut() {
@@ -432,20 +565,30 @@ fn gui(
                                 launch(&m.launches, id, true);
                             }
                         }
-                        redraw(&group, size, menu.as_ref())?;
+                        redraw(&group, size, menu.as_ref(), scroll)?;
                         continue;
                     }
                 }
+                let limit = scroll_limit(&group, size, group_y);
+                if limit > 0 && i32::from(e.event_x) >= size.0 - SCROLLBAR {
+                    let height = (size.1 - group_y).max(1);
+                    scroll = (i64::from((i32::from(e.event_y) - group_y).clamp(0, height))
+                        * i64::from(limit)
+                        / i64::from(height)) as i32;
+                    last_click = None;
+                    redraw(&group, size, menu.as_ref(), scroll)?;
+                    continue;
+                }
                 if let Some(id) = group.hit(Point {
                     x: e.event_x as i32,
-                    y: e.event_y as i32 - group_y,
+                    y: e.event_y as i32 - group_y + scroll,
                 }) {
                     group.select(id)?;
                     println!(
                         "ORIGINAL_PROGMAN_SELECTED id={id} damage={}",
                         group.damage().len()
                     );
-                    redraw(&group, size, menu.as_ref())?;
+                    redraw(&group, size, menu.as_ref(), scroll)?;
                     let double = last_click
                         .map(|(last, t)| last == id && e.time.wrapping_sub(t) <= 400)
                         .unwrap_or(false);
@@ -479,7 +622,7 @@ fn gui(
                                 })
                             };
                             if menu_changed || row_at(previous) != row_at(m.hover) {
-                                redraw(&group, size, menu.as_ref())?;
+                                redraw(&group, size, menu.as_ref(), scroll)?;
                             }
                         }
                     }
@@ -491,7 +634,7 @@ fn gui(
                     if m.state.is_open() {
                         m.state.close();
                         m.hover = None;
-                        redraw(&group, size, menu.as_ref())?;
+                        redraw(&group, size, menu.as_ref(), scroll)?;
                     }
                 }
             }
@@ -502,7 +645,7 @@ fn gui(
                         if m.state.is_open() {
                             m.state.close();
                             m.hover = None;
-                            redraw(&group, size, menu.as_ref())?;
+                            redraw(&group, size, menu.as_ref(), scroll)?;
                             continue;
                         }
                     }
@@ -523,7 +666,8 @@ fn gui(
                     } else {
                         group.rotate_selection();
                     }
-                    redraw(&group, size, menu.as_ref())?;
+                    reveal_selected(&group, size, group_y, &mut scroll);
+                    redraw(&group, size, menu.as_ref(), scroll)?;
                 } else if let Some(direction) = map.keysyms.iter().find_map(|k| match k {
                     0xff51 => Some((-1, 0)),
                     0xff52 => Some((0, -1)),
@@ -534,7 +678,8 @@ fn gui(
                     let items = group.positions();
                     if let Some(id) = nearest_item(&items, direction) {
                         group.select(id)?;
-                        redraw(&group, size, menu.as_ref())?;
+                        reveal_selected(&group, size, group_y, &mut scroll);
+                        redraw(&group, size, menu.as_ref(), scroll)?;
                     }
                 }
             }

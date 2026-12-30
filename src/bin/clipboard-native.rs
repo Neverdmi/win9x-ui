@@ -1,5 +1,7 @@
 #[path = "../clipboard_abi.rs"]
 mod host;
+#[path = "../resize_menu_min.rs"]
+mod resize_menu_min;
 use std::{collections::BTreeMap, error::Error, fs};
 use win31_linux::{
     abi::Defines,
@@ -137,6 +139,8 @@ fn proof(strings: BTreeMap<u16, String>) -> Res<()> {
 struct Paint<'a> {
     c: &'a RustConnection,
     w: u32,
+    width: u16,
+    height: u16,
     gc: u32,
     gray: u32,
     black: u32,
@@ -186,31 +190,47 @@ impl Paint<'_> {
         let bytes: Vec<_> = s
             .chars()
             .map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' })
-            .take(120)
+            .take(usize::from(self.width.saturating_sub(x.max(0) as u16) / 6).min(120))
             .collect();
         self.c.image_text8(self.w, self.gc, x, y, &bytes)?.check()?;
         Ok(())
     }
 }
-const YES: Rect = Rect {
-    x: 140,
-    y: 182,
-    w: 90,
-    h: 30,
-};
-const NO: Rect = Rect {
-    x: 250,
-    y: 182,
-    w: 90,
-    h: 30,
-};
-fn draw(p: &Paint<'_>, state: &State, prompt: bool) -> Res<()> {
+fn confirm_layout(width: u16, height: u16) -> (Rect, Rect, Rect) {
+    let panel_width = width.saturating_sub(10).min(390);
+    let x = (width.saturating_sub(panel_width) / 2) as i16;
+    let y = (height.saturating_sub(118) / 2 + 19) as i16;
+    let panel = Rect {
+        x,
+        y,
+        w: panel_width,
+        h: 118,
+    };
+    let middle = x + panel_width as i16 / 2;
+    let yes = Rect {
+        x: middle - 120,
+        y: y + 77,
+        w: 90,
+        h: 30,
+    };
+    let no = Rect {
+        x: middle - 10,
+        y: y + 77,
+        w: 90,
+        h: 30,
+    };
+    (panel, yes, no)
+}
+fn visible_lines(height: u16) -> usize {
+    usize::from(height.saturating_sub(75) / 17).max(1)
+}
+fn draw(p: &Paint<'_>, state: &State, prompt: bool, offset: usize) -> Res<()> {
     p.fill(
         Rect {
             x: 0,
             y: 0,
-            w: 520,
-            h: 290,
+            w: p.width,
+            h: p.height,
         },
         p.white,
     )?;
@@ -218,27 +238,38 @@ fn draw(p: &Paint<'_>, state: &State, prompt: bool) -> Res<()> {
         Rect {
             x: 0,
             y: 0,
-            w: 520,
+            w: p.width,
             h: 26,
         },
         p.gray,
     )?;
-    for (i, line) in host::lines(500).iter().enumerate().take(12) {
+    let lines = host::lines(p.width.saturating_sub(20));
+    for (i, line) in lines
+        .iter()
+        .skip(offset)
+        .take(visible_lines(p.height))
+        .enumerate()
+    {
         p.text(8, 45 + i as i16 * 17, line, p.black, p.white)?;
     }
     p.fill(
         Rect {
             x: 0,
-            y: 260,
-            w: 520,
+            y: p.height.saturating_sub(30) as i16,
+            w: p.width,
             h: 30,
         },
         p.gray,
     )?;
+    let status = if lines.len() > visible_lines(p.height) {
+        format!("Scratch clipboard (scroll {}/{})", offset + 1, lines.len())
+    } else {
+        "Private scratch clipboard; no system clipboard access.".into()
+    };
     p.text(
         8,
-        279,
-        "Private scratch clipboard; no system clipboard access.",
+        p.height.saturating_sub(11) as i16,
+        &status,
         p.black,
         p.gray,
     )?;
@@ -258,24 +289,12 @@ fn draw(p: &Paint<'_>, state: &State, prompt: bool) -> Res<()> {
     if prompt {
         let s = host::snapshot();
         if let Some((title, msg)) = s.prompts.last() {
-            p.fill(
-                Rect {
-                    x: 65,
-                    y: 105,
-                    w: 390,
-                    h: 118,
-                },
-                p.gray,
-            )?;
-            p.frame(Rect {
-                x: 65,
-                y: 105,
-                w: 390,
-                h: 118,
-            })?;
-            p.text(75, 125, title, p.black, p.gray)?;
-            p.text(75, 151, msg, p.black, p.gray)?;
-            for (r, label) in [(YES, "Yes"), (NO, "No")] {
+            let (panel, yes, no) = confirm_layout(p.width, p.height);
+            p.fill(panel, p.gray)?;
+            p.frame(panel)?;
+            p.text(panel.x + 10, panel.y + 20, title, p.black, p.gray)?;
+            p.text(panel.x + 10, panel.y + 46, msg, p.black, p.gray)?;
+            for (r, label) in [(yes, "Yes"), (no, "No")] {
                 p.frame(r)?;
                 p.text(r.x + 25, r.y + 20, label, p.black, p.gray)?;
             }
@@ -302,6 +321,9 @@ fn main() -> Res<()> {
     host::start(strings);
     let base = read_menu(&args[1], "CBMENU")?;
     let mut state = model(&base);
+    let min = resize_menu_min::minimum_with_menus(&state, (400, 180));
+    let width = 520u16.max(min.0);
+    let height = 290u16.max(min.1);
     let (c, n) = x11rb::connect(None)?;
     let s = &c.setup().roots[n];
     let w = c.generate_id()?;
@@ -316,14 +338,19 @@ fn main() -> Res<()> {
         s.root,
         0,
         0,
-        520,
-        290,
+        width,
+        height,
         0,
         WindowClass::INPUT_OUTPUT,
         0,
         &CreateWindowAux::new()
             .background_pixel(s.white_pixel)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::KEY_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
     )?
     .check()?;
     let proto = c.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
@@ -342,43 +369,70 @@ fn main() -> Res<()> {
     c.open_font(font, b"fixed")?.check()?;
     c.create_gc(gc, w, &CreateGCAux::new().font(font))?
         .check()?;
+    let mut normal = [0u32; 18];
+    normal[0] = 1 << 4;
+    normal[5] = u32::from(min.0);
+    normal[6] = u32::from(min.1);
+    c.change_property32(
+        PropMode::REPLACE,
+        w,
+        AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS,
+        &normal,
+    )?
+    .check()?;
     c.map_window(w)?.check()?;
-    let p = Paint {
+    let mut p = Paint {
         c: &c,
         w,
+        width,
+        height,
         gc,
         gray,
         black: s.black_pixel,
         white: s.white_pixel,
     };
     let mut prompt = false;
-    draw(&p, &state, false)?;
+    let mut offset = 0usize;
+    draw(&p, &state, false, offset)?;
     if args.len() == 3 {
         assert_eq!(host::snapshot().items.len(), 3);
         host::choose(host::OEM);
         state = model(&base);
-        draw(&p, &state, false)?;
+        draw(&p, &state, false, offset)?;
         assert!(host::lines(500)[0].contains("OEM"));
         host::clear(false, false);
-        draw(&p, &state, true)?;
+        draw(&p, &state, true, offset)?;
         host::clear(true, false);
         state = model(&base);
-        draw(&p, &state, false)?;
+        draw(&p, &state, false, offset)?;
         assert_eq!(host::snapshot().format_count, 0);
-        assert_eq!(c.get_geometry(w)?.reply()?.width, 520);
+        assert_eq!(c.get_geometry(w)?.reply()?.width, width);
         println!("CLIPBOARD_ORIGINAL_X11_PASS dynamic menu and text, clear scratch only");
         return Ok(());
     }
     loop {
         match c.wait_for_event()? {
             Event::Expose(_) => {}
+            Event::ConfigureNotify(e) if e.window == w => {
+                p.width = e.width;
+                p.height = e.height;
+            }
+            Event::ButtonPress(e) if matches!(e.detail, 4 | 5) && !prompt && !state.is_open() => {
+                offset = if e.detail == 4 {
+                    offset.saturating_sub(1)
+                } else {
+                    offset + 1
+                };
+            }
             Event::ButtonPress(e) if e.detail == 1 => {
                 if prompt {
-                    if YES.contains(e.event_x, e.event_y) {
+                    let (_, yes, no) = confirm_layout(p.width, p.height);
+                    if yes.contains(e.event_x, e.event_y) {
                         host::clear(true, false);
                         prompt = false;
                         state = model(&base);
-                    } else if NO.contains(e.event_x, e.event_y) {
+                    } else if no.contains(e.event_x, e.event_y) {
                         prompt = false;
                     }
                 } else if let Action::Command(id) = state.click(e.event_x, e.event_y) {
@@ -390,11 +444,13 @@ fn main() -> Res<()> {
                         }
                         "CBM_AUTO" => {
                             host::choose(host::AUTO);
+                            offset = 0;
                             state = model(&base);
                         }
                         other => {
                             if let Ok(id) = other.parse() {
                                 host::choose(id);
+                                offset = 0;
                                 state = model(&base);
                             }
                         }
@@ -418,9 +474,15 @@ fn main() -> Res<()> {
                 }
             }
             Event::ClientMessage(e) if e.type_ == proto && e.data.as_data32()[0] == delete => break,
+            Event::DestroyNotify(e) if e.window == w => return Ok(()),
             _ => {}
         }
-        draw(&p, &state, prompt)?;
+        offset = offset.min(
+            host::lines(p.width.saturating_sub(20))
+                .len()
+                .saturating_sub(visible_lines(p.height)),
+        );
+        draw(&p, &state, prompt, offset)?;
     }
     Ok(())
 }

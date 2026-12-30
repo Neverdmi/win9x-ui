@@ -30,6 +30,7 @@ def main():
     fetch_name = bind(x, "XFetchName", C.c_int, D, W, P(C.c_char_p))
     free = bind(x, "XFree", C.c_int, C.c_void_p)
     focus = bind(x, "XSetInputFocus", C.c_int, D, W, C.c_int, W)
+    resize = bind(x, "XResizeWindow", C.c_int, D, W, C.c_uint, C.c_uint)
     keysym_code = bind(x, "XKeysymToKeycode", C.c_uint, D, C.c_ulong)
     mapping = bind(x, "XGetKeyboardMapping", P(C.c_ulong), D, C.c_ubyte, C.c_int, P(C.c_int))
     fake_key = bind(xt, "XTestFakeKeyEvent", C.c_int, D, C.c_uint, C.c_int, C.c_ulong)
@@ -68,7 +69,7 @@ def main():
                 time.sleep(.05)
             assert window, "Terminal did not map"
             atom = intern(d, b"_WIN31_TERMINAL_TEST_SCREEN", 0)
-            def rows():
+            def rows(raw=False):
                 kind, fmt, n, remaining, data = W(), C.c_int(), W(), W(), P(C.c_ubyte)()
                 r = prop(d, window, atom, 0, 8192, 0, 0, C.byref(kind),
                          C.byref(fmt), C.byref(n), C.byref(remaining), C.byref(data))
@@ -76,7 +77,7 @@ def main():
                 try:
                     if fmt.value != 8 or not data:
                         return []
-                    return [line.strip() for line in C.string_at(data, n.value).splitlines()]
+                    return [line if raw else line.strip() for line in C.string_at(data, n.value).splitlines()]
                 finally:
                     if data:
                         free(data)
@@ -126,6 +127,30 @@ def main():
             key(0xff52)  # Up arrow: Bash/readline history
             key(0xff0d)
             wait_for(b"42", 2)
+            # Actual X11 configure events must update BOTH viewport grid
+            # and the live controlling PTY size observed by the shell.
+            def change_size(width,height,nrows,ncols):
+                resize(d,window,width,height);sync(d,0)
+                for _ in range(120):
+                    lines=rows(raw=True)
+                    if len(lines)==nrows and all(len(line)==ncols for line in lines):
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(f"terminal grid did not resize to {nrows}x{ncols}")
+                # WSL1 lacks slave stty termios support; the app itself
+                # checks master TIOCGWINSZ after the syscall. Native Linux
+                # additionally must report the exact size via stty.
+                wsl1=os.uname().release.startswith("4.4.") and os.uname().release.endswith("-Microsoft")
+                if not wsl1:
+                    type_line("stty size")
+                    wait_for(f"{nrows} {ncols}".encode())
+                else:
+                    print(f"WSL1: {nrows}x{ncols} grid and master readback, slave stty unavailable")
+            change_size(736,568,32,120)
+            assert rows().count(b"42")>=2, "existing output lost on expand"
+            change_size(256,248,12,40)
+            print("TERMINAL_X11_RESIZE_PASS actual ConfigureNotify and screen grid; PTY readback")
             type_line("sleep 30")
             time.sleep(.3)
             key(ord("c"), control=True)

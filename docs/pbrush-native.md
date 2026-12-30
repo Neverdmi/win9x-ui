@@ -30,3 +30,12 @@ target/release/pbrush-native local-original/apps/pbrush
 Choose a supported tool on the toolbar, select a foreground swatch, drag
 on the canvas and release. Right click cancels a pending drag or selects a
 background swatch. Ctrl+Z undoes the previously committed operation.
+
+## Window resizing
+
+The client supports 350×380 through 2128×2163 pixels. It fits the same
+620×350 logical canvas proportionally into the current viewport, using
+nearest-neighbor pixels and an inverse mouse transform. Shrinking or growing
+the window never resamples the backing drawing, clears the undo buffer, or
+changes BMP export dimensions. The palette reflows along the bottom. A pending
+drag is canceled on a size change to avoid a discontinuity from old coordinates.

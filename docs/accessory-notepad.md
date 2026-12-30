@@ -10,3 +10,5 @@ target/release/accessory-notepad local-original/apps/notepad/messages/usa/NOTEPA
 ```
 
 A complete Notepad file chooser, printing, clipboard, full word wrap and undo remain outside this milestone.
+
+The visible rows and columns recompute on client resize, with horizontal scrolling to keep the caret visible for long lines.

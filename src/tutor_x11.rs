@@ -1,3 +1,5 @@
+#[path = "classic_resize_hints.rs"]
+mod size_hints;
 use crate::{
     tutor_abi as abi,
     tutor_resource::{self as res, Bitmap, Dialog},
@@ -98,6 +100,7 @@ impl Display {
         )?
         .check()?;
         c.close_font(f)?.check()?;
+        size_hints::set(&c, w, (width, height), (4096, 4096))?;
         c.map_window(w)?.check()?;
         c.flush()?;
         Ok(Self {
@@ -168,6 +171,36 @@ impl Display {
         Ok(())
     }
 }
+/// Transform original control rectangles into the available client area.
+/// The 20-pixel status strip is deliberately excluded from the transform.
+fn dialog_rect(r: Rect, base: (u16, u16), size: (u16, u16)) -> Rect {
+    let sx = |v: i32| v * i32::from(size.0) / i32::from(base.0);
+    let sy = |v: i32| {
+        v * i32::from(size.1.saturating_sub(20).max(1))
+            / i32::from(base.1.saturating_sub(20).max(1))
+    };
+    let left = sx(i32::from(r.x));
+    let right = sx(i32::from(r.x) + i32::from(r.w));
+    let top = sy(i32::from(r.y));
+    let bottom = sy(i32::from(r.y) + i32::from(r.h));
+    Rect {
+        x: left as i16,
+        y: top as i16,
+        w: (right - left).max(1) as u16,
+        h: (bottom - top).max(1) as u16,
+    }
+}
+fn topic_rows(height: u16) -> usize {
+    usize::from(height.saturating_sub(55) / 14).max(1)
+}
+fn topic_columns(width: u16) -> usize {
+    usize::from(width.saturating_sub(30) / 6).max(4)
+}
+fn topic_max_scroll(text: &str, width: u16, height: u16) -> usize {
+    res::wrap(text, topic_columns(width))
+        .len()
+        .saturating_sub(topic_rows(height))
+}
 enum Page {
     Dialog(abi::Mode),
     Topic(String),
@@ -180,6 +213,8 @@ fn draw(
     topics: &BTreeMap<String, String>,
     bmp: &Bitmap,
     status: &str,
+    base: (u16, u16),
+    topic_scroll: usize,
 ) -> Result<()> {
     x.rect(
         Rect {
@@ -199,10 +234,17 @@ fn draw(
                 instr
             };
             for c in &d.controls {
-                let r = c.rect;
+                let r = dialog_rect(c.rect, base, (x.width, x.height));
                 match c.kind.as_str() {
                     "Static" => x.rect(r, x.black, true)?,
-                    "TutBmpCtrl" => x.bmp(r, bmp)?,
+                    "TutBmpCtrl" => {
+                        let b = Rect {
+                            x: r.x + (r.w.saturating_sub(bmp.w as u16) / 2) as i16,
+                            y: r.y + (r.h.saturating_sub(bmp.h as u16) / 2) as i16,
+                            ..r
+                        };
+                        x.bmp(b, bmp)?;
+                    }
                     "LTEXT" => {
                         for (i, s) in res::wrap(&c.label, (r.w / 6).max(4) as usize)
                             .iter()
@@ -245,9 +287,10 @@ fn draw(
                 x.white,
                 true,
             )?;
-            for (i, s) in res::wrap(text, (x.width.saturating_sub(30) / 6) as usize)
+            for (i, s) in res::wrap(text, topic_columns(x.width))
                 .iter()
-                .take(((x.height - 55) / 14) as usize)
+                .skip(topic_scroll.min(topic_max_scroll(text, x.width, x.height)))
+                .take(topic_rows(x.height))
                 .enumerate()
             {
                 x.text(15, 25 + i as i16 * 14, s)?;
@@ -300,25 +343,56 @@ pub fn run(
     menu_defs: &Defines,
     smoke: bool,
 ) -> Result<()> {
-    let x = Display::open(
+    let base = (
         menu.width.max(instr.width),
         menu.height.max(instr.height) + 20,
-        &bmp,
-    )?;
+    );
+    let mut x = Display::open(base.0, base.1, &bmp)?;
+    let mut topic_scroll = 0usize;
     let mut page = Page::Dialog(abi::Mode::Menu);
     abi::init(abi::Mode::Menu);
     let mut status = String::new();
-    draw(&x, &page, &menu, &instr, &topics, &bmp, &status)?;
+    draw(
+        &x,
+        &page,
+        &menu,
+        &instr,
+        &topics,
+        &bmp,
+        &status,
+        base,
+        topic_scroll,
+    )?;
     if smoke {
         let h = abi::click(abi::Mode::Menu, defs.resolve("ID_START").ok_or("start ID")?);
         if h.result != menu_defs.resolve("CHG_MENU_GROUP_INTRO").map(i32::from) {
             return Err("menu routing mismatch".into());
         }
         page = Page::Topic(res::initial_topic("CHG_MENU_GROUP_INTRO").unwrap().into());
-        draw(&x, &page, &menu, &instr, &topics, &bmp, &status)?;
+        draw(
+            &x,
+            &page,
+            &menu,
+            &instr,
+            &topics,
+            &bmp,
+            &status,
+            base,
+            topic_scroll,
+        )?;
         page = Page::Dialog(abi::Mode::Instructions);
         abi::init(abi::Mode::Instructions);
-        draw(&x, &page, &menu, &instr, &topics, &bmp, &status)?;
+        draw(
+            &x,
+            &page,
+            &menu,
+            &instr,
+            &topics,
+            &bmp,
+            &status,
+            base,
+            topic_scroll,
+        )?;
         let h = abi::click(abi::Mode::Instructions, 2);
         if h.result != Some(1) {
             return Err("instruction exit".into());
@@ -335,9 +409,33 @@ pub fn run(
         loop {
             match x.c.wait_for_event()? {
                 Event::Expose(e) if e.count == 0 => {}
+                Event::ConfigureNotify(e) if e.window == x.w => {
+                    x.width = e.width.clamp(base.0, 4096);
+                    x.height = e.height.clamp(base.1, 4096);
+                    if let Page::Topic(key) = &page {
+                        if let Some(text) = topics.get(key) {
+                            topic_scroll =
+                                topic_scroll.min(topic_max_scroll(text, x.width, x.height));
+                        }
+                    }
+                }
+                Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
+                    if let Page::Topic(key) = &page {
+                        if let Some(text) = topics.get(key) {
+                            let max = topic_max_scroll(text, x.width, x.height);
+                            topic_scroll = if e.detail == 4 {
+                                topic_scroll.saturating_sub(3)
+                            } else {
+                                (topic_scroll + 3).min(max)
+                            };
+                        }
+                    }
+                }
                 Event::ButtonPress(e) if e.detail == 1 => match &page {
                     Page::Topic(_) => {
-                        if e.event_x < 115 && e.event_y >= x.height as i16 - 38 {
+                        if (10..110).contains(&e.event_x)
+                            && (x.height as i16 - 35..x.height as i16 - 12).contains(&e.event_y)
+                        {
                             page = Page::Dialog(abi::Mode::Menu);
                             abi::init(abi::Mode::Menu);
                             status.clear();
@@ -351,7 +449,9 @@ pub fn run(
                             &instr
                         };
                         let clicked = d.controls.iter().find(|c| {
-                            c.kind.contains("PUSHBUTTON") && c.rect.contains(e.event_x, e.event_y)
+                            c.kind.contains("PUSHBUTTON")
+                                && dialog_rect(c.rect, base, (x.width, x.height))
+                                    .contains(e.event_x, e.event_y)
                         });
                         let h = if let Some(c) = clicked {
                             abi::click(mode, c.id)
@@ -387,6 +487,7 @@ pub fn run(
                                 let topic = res::initial_topic(route).ok_or("unsupported route")?;
                                 println!("TUTOR_ORIGINAL_LESSON_TOPIC {topic}");
                                 page = Page::Topic(topic.into());
+                                topic_scroll = 0;
                                 status.clear();
                             }
                         }
@@ -394,6 +495,22 @@ pub fn run(
                 },
                 Event::KeyPress(e) => {
                     let k = x.c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
+                    if let Page::Topic(key) = &page {
+                        if let Some(text) = topics.get(key) {
+                            let max = topic_max_scroll(text, x.width, x.height);
+                            match k.first().copied().unwrap_or(0) {
+                                0xff52 => topic_scroll = topic_scroll.saturating_sub(1),
+                                0xff54 => topic_scroll = (topic_scroll + 1).min(max),
+                                0xff55 => {
+                                    topic_scroll = topic_scroll.saturating_sub(topic_rows(x.height))
+                                }
+                                0xff56 => {
+                                    topic_scroll = (topic_scroll + topic_rows(x.height)).min(max)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if k.first() == Some(&0xff1b) {
                         match page {
                             Page::Topic(_) => {
@@ -415,7 +532,17 @@ pub fn run(
                 Event::DestroyNotify(e) if e.window == x.w => return Ok(()),
                 _ => continue,
             }
-            draw(&x, &page, &menu, &instr, &topics, &bmp, &status)?;
+            draw(
+                &x,
+                &page,
+                &menu,
+                &instr,
+                &topics,
+                &bmp,
+                &status,
+                base,
+                topic_scroll,
+            )?;
         }
     }
     x.c.free_gc(x.g)?.check()?;

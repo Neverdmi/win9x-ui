@@ -10,3 +10,5 @@ xvfb-run -a ./target/release/charmap-native local-original/apps/charmap --smoke
 ```
 
 Proof covers all 224 grid cells, bounds, selected text, RTF escaped syntax and high byte, whole copy, empty and rejected clipboard-open behavior. No original executable code is linked.
+
+Resizing recomputes control anchors, grid cell geometry and mouse hit testing; fonts remain classic pixel sizes. The edit buffer and grid consume added space, with a 620×220 minimum for the supplied dialog.

@@ -25,6 +25,7 @@ mod linux {
     const O_CLOEXEC: i32 = 0x80000;
     const TIOCSCTTY: usize = 0x540e;
     const TIOCSWINSZ: usize = 0x5414;
+    const TIOCGWINSZ: usize = 0x5413;
     #[repr(C)]
     struct Winsize {
         row: u16,
@@ -73,9 +74,10 @@ mod linux {
                 .open(OsStr::from_bytes(
                     unsafe { CStr::from_ptr(name.as_ptr()) }.to_bytes(),
                 ))?;
+            let (rows, cols) = super::super::host::dimensions();
             let size = Winsize {
-                row: super::super::host::ROWS as u16,
-                col: super::super::host::COLS as u16,
+                row: rows as u16,
+                col: cols as u16,
                 xp: 0,
                 yp: 0,
             };
@@ -103,6 +105,36 @@ mod linux {
                 pending: Vec::new(),
                 eof: false,
             })
+        }
+        pub fn resize(&self, rows: usize, cols: usize, width: u16, height: u16) -> io::Result<()> {
+            let size = Winsize {
+                row: rows as u16,
+                col: cols as u16,
+                xp: width,
+                yp: height,
+            };
+            if self.eof {
+                return Ok(());
+            }
+            let master = self.master.as_ref().expect("master");
+            ok(unsafe { ioctl(master.as_raw_fd(), TIOCSWINSZ, &size as *const Winsize) })?;
+            let mut observed = Winsize {
+                row: 0,
+                col: 0,
+                xp: 0,
+                yp: 0,
+            };
+            ok(unsafe {
+                ioctl(
+                    master.as_raw_fd(),
+                    TIOCGWINSZ,
+                    &mut observed as *mut Winsize,
+                )
+            })?;
+            if (observed.row, observed.col) != (size.row, size.col) {
+                return Err(io::Error::other("PTY window size readback mismatch"));
+            }
+            Ok(())
         }
         pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
             if self.eof {
@@ -196,6 +228,12 @@ pub struct Shell;
 #[cfg(not(target_os = "linux"))]
 impl Shell {
     pub fn start() -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Linux PTY required",
+        ))
+    }
+    pub fn resize(&self, _: usize, _: usize, _: u16, _: u16) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Linux PTY required",

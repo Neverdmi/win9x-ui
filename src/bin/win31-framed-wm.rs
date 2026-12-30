@@ -1,8 +1,11 @@
 //! Private X11 session host that draws the original USER non-client frame.
 #[path = "../win16_frame_original.rs"]
 mod original;
+#[path = "../wm_window_policy.rs"]
+mod policy;
 #[path = "../wm_hotkeys.rs"]
 mod wm_hotkeys;
+use policy::{ShelfLayout, SizeHints, Span, PAD};
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
@@ -32,6 +35,7 @@ struct Managed {
     minimized: bool,
     above: bool,
     restore: Option<Geometry>,
+    hints: SizeHints,
 }
 #[derive(Clone, Copy, Debug)]
 struct Geometry {
@@ -101,6 +105,17 @@ struct Atoms {
     max_v: u32,
     change_state: u32,
     reload: u32,
+    shelf_window: u32,
+    shelf_ids: u32,
+    shelf_visible: u32,
+}
+struct Shelf {
+    window: u32,
+    width: u16,
+    root_height: u16,
+    height: u16,
+    page: usize,
+    mapped: bool,
 }
 struct Host {
     c: RustConnection,
@@ -128,6 +143,7 @@ struct Host {
     launches: Launches,
     hotkeys: Hotkeys,
     display: String,
+    shelf: Shelf,
 }
 fn tolerant(r: Result<(), ReplyError>) -> R<bool> {
     match r {
@@ -230,7 +246,8 @@ impl Host {
                 EventMask::SUBSTRUCTURE_REDIRECT
                     | EventMask::SUBSTRUCTURE_NOTIFY
                     | EventMask::PROPERTY_CHANGE
-                    | EventMask::KEY_PRESS,
+                    | EventMask::KEY_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
             ),
         )?
         .check()?;
@@ -263,6 +280,9 @@ impl Host {
             max_v: atom(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
             change_state: atom(b"WM_CHANGE_STATE")?,
             reload: atom(b"_WINUI_RELOAD_BINDINGS")?,
+            shelf_window: atom(b"_WINUI_MINIMIZED_SHELF")?,
+            shelf_ids: atom(b"_WINUI_MINIMIZED_WINDOWS")?,
+            shelf_visible: atom(b"_WINUI_SHELF_VISIBLE")?,
         };
         let style = CaptionStyle::default();
         let metric = original::render(&theme, 128, 96, "", (font_w, font_h), style, true, &[])?;
@@ -279,6 +299,43 @@ impl Host {
         {
             return Err("invalid original client geometry".into());
         }
+        let geometry = c.get_geometry(root)?.reply()?;
+        let shelf_window = c.generate_id()?;
+        let shelf_height = (font_h + 18)
+            .clamp(30, 44)
+            .min(geometry.height.saturating_sub(32).max(1));
+        c.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            shelf_window,
+            root,
+            0,
+            geometry.height.saturating_sub(shelf_height) as i16,
+            geometry.width,
+            shelf_height,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &CreateWindowAux::new().override_redirect(1).event_mask(
+                EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+            ),
+        )?
+        .check()?;
+        c.change_property8(
+            PropMode::REPLACE,
+            shelf_window,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Minimized windows",
+        )?
+        .check()?;
+        c.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms.shelf_window,
+            AtomEnum::WINDOW,
+            &[shelf_window],
+        )?
+        .check()?;
         let mut host = Self {
             c,
             root,
@@ -308,6 +365,14 @@ impl Host {
             }),
             hotkeys: Hotkeys::default(),
             display: display.to_string(),
+            shelf: Shelf {
+                window: shelf_window,
+                width: geometry.width,
+                root_height: geometry.height,
+                height: shelf_height,
+                page: 0,
+                mapped: false,
+            },
         };
         host.reload_bindings();
         // Original configured background color, not a baked theme asset.
@@ -318,6 +383,7 @@ impl Host {
             .change_window_attributes(root, &ChangeWindowAttributesAux::new().background_pixel(bg))?
             .check()?;
         host.c.clear_area(false, root, 0, 0, 0, 0)?.check()?;
+        host.sync_shelf()?;
         host.publish()?;
         Ok(host)
     }
@@ -360,6 +426,312 @@ impl Host {
         self.c.flush()?;
         Ok(())
     }
+    fn read_hints(&self, window: u32) -> SizeHints {
+        let values = self
+            .c
+            .get_property(
+                false,
+                window,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                0,
+                18,
+            )
+            .ok()
+            .and_then(|r| r.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect::<Vec<_>>()))
+            .unwrap_or_default();
+        SizeHints::parse(&values)
+    }
+    fn update_hints(&mut self, w: u32) -> R<()> {
+        let Some(mut m) = self.known.get(&w).copied() else {
+            return Ok(());
+        };
+        m.hints = self.read_hints(w);
+        if m.restore.is_some() && m.hints.fixed() {
+            if let Some(saved) = m.restore.take() {
+                m.set_geometry(saved);
+            }
+        } else if m.restore.is_some() {
+            m.set_geometry(self.max_geometry(m.hints));
+        }
+        self.apply_geometry(m, None)
+    }
+    fn shelf_reserved(&self) -> u16 {
+        if self.shelf.mapped {
+            self.shelf.height
+        } else {
+            0
+        }
+    }
+    fn max_geometry(&self, hints: SizeHints) -> Geometry {
+        let w = i32::from(self.shelf.width) - self.left - self.right;
+        let h = i32::from(self.shelf.root_height.saturating_sub(self.shelf_reserved()))
+            - self.top
+            - self.bottom;
+        let (w, h) = hints.constrain(w, h);
+        Geometry { x: 0, y: 0, w, h }
+    }
+    fn minimized_ids(&self) -> Vec<u32> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|w| self.known.get(w).is_some_and(|m| m.minimized))
+            .collect()
+    }
+    fn raise_shelf(&self) -> R<()> {
+        if self.shelf.mapped {
+            self.c
+                .configure_window(
+                    self.shelf.window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+        }
+        Ok(())
+    }
+    fn sync_shelf(&mut self) -> R<()> {
+        let ids = self.minimized_ids();
+        let g = self.c.get_geometry(self.root)?.reply()?;
+        let height = (self.font_h + 18)
+            .clamp(30, 44)
+            .min(g.height.saturating_sub(32).max(1));
+        let changed = g.width != self.shelf.width
+            || g.height != self.shelf.root_height
+            || height != self.shelf.height
+            || self.shelf.mapped == ids.is_empty();
+        self.shelf.width = g.width;
+        self.shelf.root_height = g.height;
+        self.shelf.height = height;
+        if ids.is_empty() {
+            if self.shelf.mapped {
+                self.c.unmap_window(self.shelf.window)?.check()?;
+            }
+            self.shelf.mapped = false;
+            self.shelf.page = 0;
+        } else {
+            self.c
+                .configure_window(
+                    self.shelf.window,
+                    &ConfigureWindowAux::new()
+                        .x(0)
+                        .y(i32::from(g.height.saturating_sub(height)))
+                        .width(u32::from(g.width))
+                        .height(u32::from(height))
+                        .stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+            if !self.shelf.mapped {
+                self.c.map_window(self.shelf.window)?.check()?;
+            }
+            self.shelf.mapped = true;
+        }
+        self.c
+            .change_property32(
+                PropMode::REPLACE,
+                self.shelf.window,
+                self.atoms.shelf_ids,
+                AtomEnum::WINDOW,
+                &ids,
+            )?
+            .check()?;
+        if changed {
+            // Keep saved normal geometry intact; only the maximized work area
+            // changes when the shelf or actual root dimensions change.
+            let maximized: Vec<_> = self
+                .known
+                .values()
+                .copied()
+                .filter(|m| m.restore.is_some())
+                .collect();
+            for mut m in maximized {
+                m.set_geometry(self.max_geometry(m.hints));
+                self.apply_geometry(m, None)?;
+            }
+        }
+        self.draw_shelf()?;
+        self.raise_shelf()
+    }
+    fn shelf_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: usize) -> R<()> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let c = self.theme.colors[color];
+        let rgb = ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255);
+        let px = self.color(rgb)?;
+        self.c
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(px))?;
+        self.c.poly_fill_rectangle(
+            self.shelf.window,
+            self.gc,
+            &[Rectangle {
+                x: x as i16,
+                y: y as i16,
+                width: w,
+                height: h,
+            }],
+        )?;
+        Ok(())
+    }
+    fn shelf_button(&mut self, r: Span) -> R<()> {
+        let y = PAD;
+        let h = self.shelf.height.saturating_sub(2 * PAD);
+        if h < 3 || r.w < 3 {
+            return Ok(());
+        }
+        self.shelf_rect(r.x, y, r.w, h, 6)?;
+        self.shelf_rect(r.x + 1, y + 1, r.w - 2, h - 2, 15)?;
+        self.shelf_rect(r.x + 1, y + 1, r.w - 2, 1, 20)?;
+        self.shelf_rect(r.x + 1, y + 1, 1, h - 2, 20)?;
+        self.shelf_rect(r.x + 1, y + h - 2, r.w - 2, 1, 16)?;
+        self.shelf_rect(r.x + r.w - 2, y + 1, 1, h - 2, 16)?;
+        Ok(())
+    }
+    fn shelf_text(&mut self, r: Span, x: u16, text: &str, color: usize) -> R<()> {
+        let right = r.x.saturating_add(r.w).saturating_sub(3);
+        let n = usize::from(right.saturating_sub(x) / self.font_w).min(78);
+        if n == 0 {
+            return Ok(());
+        }
+        let mut text = text.as_bytes().to_vec();
+        if text.len() > n {
+            text.truncate(n);
+            if n >= 3 {
+                text[n - 3..].copy_from_slice(b"...");
+            }
+        }
+        let c = self.theme.colors[color];
+        let rgb = ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255);
+        let px = self.color(rgb)?;
+        self.c
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(px))?;
+        let mut item = vec![text.len() as u8, 0];
+        item.extend(text);
+        let y =
+            (i32::from(self.shelf.height) - i32::from(self.font_h)) / 2 + i32::from(self.ascent);
+        self.c
+            .poly_text8(self.shelf.window, self.gc, x as i16, y as i16, &item)?;
+        Ok(())
+    }
+    fn shelf_icon(&mut self, r: Span) -> R<u16> {
+        let Some(icon) = self.theme.glyph_bitmap(3) else {
+            return Ok(r.x + 4);
+        };
+        let w = icon.width as u16;
+        let h = icon.height as u16;
+        if r.w < w + 14 || self.shelf.height < h + 4 {
+            return Ok(r.x + 4);
+        }
+        let x = r.x + 4;
+        let y = (self.shelf.height - h) / 2;
+        let mut colors = BTreeMap::<u32, Vec<Rectangle>>::new();
+        for yy in 0..h {
+            let mut xx = 0;
+            while xx < w {
+                let rgb = icon.pixels[usize::from(yy) * usize::from(w) + usize::from(xx)];
+                let mut end = xx + 1;
+                while end < w
+                    && icon.pixels[usize::from(yy) * usize::from(w) + usize::from(end)] == rgb
+                {
+                    end += 1;
+                }
+                colors.entry(rgb).or_default().push(Rectangle {
+                    x: (x + xx) as i16,
+                    y: (y + yy) as i16,
+                    width: end - xx,
+                    height: 1,
+                });
+                xx = end;
+            }
+        }
+        for (rgb, rects) in colors {
+            let px = self.color(rgb)?;
+            self.c
+                .change_gc(self.gc, &ChangeGCAux::new().foreground(px))?;
+            self.c
+                .poly_fill_rectangle(self.shelf.window, self.gc, &rects)?;
+        }
+        Ok(x + w + 4)
+    }
+    fn draw_shelf(&mut self) -> R<()> {
+        let ids = self.minimized_ids();
+        let layout = ShelfLayout::new(self.shelf.width, ids.len(), self.shelf.page);
+        self.shelf.page = layout.page;
+        let visible: Vec<_> = layout
+            .visible
+            .iter()
+            .filter_map(|(i, _)| ids.get(*i).copied())
+            .collect();
+        self.c
+            .change_property32(
+                PropMode::REPLACE,
+                self.shelf.window,
+                self.atoms.shelf_visible,
+                AtomEnum::WINDOW,
+                &visible,
+            )?
+            .check()?;
+        if !self.shelf.mapped {
+            return Ok(());
+        }
+        self.shelf_rect(0, 0, self.shelf.width, self.shelf.height, 1)?;
+        self.shelf_rect(0, 0, self.shelf.width, 1, 6)?;
+        self.shelf_rect(0, 1, self.shelf.width, 1, 20)?;
+        if let Some(r) = layout.prev {
+            self.shelf_button(r)?;
+            self.shelf_text(r, r.x + 5, "<", if layout.page == 0 { 17 } else { 18 })?;
+        }
+        if let Some(r) = layout.next {
+            self.shelf_button(r)?;
+            self.shelf_text(
+                r,
+                r.x + 5,
+                ">",
+                if layout.page == layout.last_page {
+                    17
+                } else {
+                    18
+                },
+            )?;
+        }
+        for (index, r) in layout.visible {
+            let Some(id) = ids.get(index) else { continue };
+            self.shelf_button(r)?;
+            let x = self.shelf_icon(r)?;
+            let mut title = self.title(*id);
+            if title.is_empty() {
+                title = format!("Window {id}");
+            }
+            self.shelf_text(r, x, &title, 18)?;
+        }
+        self.c.flush()?;
+        Ok(())
+    }
+    fn shelf_press(&mut self, e: ButtonPressEvent) -> R<()> {
+        let ids = self.minimized_ids();
+        let layout = ShelfLayout::new(self.shelf.width, ids.len(), self.shelf.page);
+        if e.detail == 4 {
+            self.shelf.page = layout.page.saturating_sub(1);
+        } else if e.detail == 5 {
+            self.shelf.page = (layout.page + 1).min(layout.last_page);
+        } else if e.detail == 1
+            && e.event_x >= 0
+            && e.event_y >= i16::try_from(PAD).unwrap()
+            && e.event_y < i16::try_from(self.shelf.height.saturating_sub(PAD)).unwrap()
+        {
+            let x = e.event_x as u16;
+            if layout.prev.is_some_and(|r| r.contains(x)) {
+                self.shelf.page = layout.page.saturating_sub(1);
+            } else if layout.next.is_some_and(|r| r.contains(x)) {
+                self.shelf.page = (layout.page + 1).min(layout.last_page);
+            } else if let Some((i, _)) = layout.visible.iter().find(|(_, r)| r.contains(x)) {
+                if let Some(id) = ids.get(*i) {
+                    return self.activate(*id, true);
+                }
+            }
+        }
+        self.draw_shelf()
+    }
     fn title(&self, w: u32) -> String {
         self.c
             .get_property(false, w, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 80)
@@ -398,6 +770,7 @@ impl Host {
         }
         let style = CaptionStyle {
             maximized: m.restore.is_some(),
+            maximize_button: !m.hints.fixed(),
             ..Default::default()
         };
         let img = original::render(
@@ -542,8 +915,8 @@ impl Host {
         if g.width > 4000 || g.height > 4000 {
             return Err("client geometry exceeds bounded original renderer".into());
         }
-        let cw = g.width.max(80);
-        let ch = g.height.max(32);
+        let hints = self.read_hints(w);
+        let (cw, ch) = hints.constrain(i32::from(g.width), i32::from(g.height));
         let (fw, fh) = self.dimensions(cw, ch);
         let frame = self.c.generate_id()?;
         // Original group layouts have fixed coordinates. At first mapping,
@@ -551,7 +924,8 @@ impl Host {
         // keep the upper-left caption accessible instead of opening off-screen.
         let screen = self.c.get_geometry(self.root)?.reply()?;
         let x = i32::from(g.x).clamp(0, i32::from(screen.width.saturating_sub(fw)));
-        let y = i32::from(g.y).clamp(0, i32::from(screen.height.saturating_sub(fh)));
+        let work_height = screen.height.saturating_sub(self.shelf_reserved());
+        let y = i32::from(g.y).clamp(0, i32::from(work_height.saturating_sub(fh)));
         let bg = self.color(0xc0c0c0)?;
         self.c
             .create_window(
@@ -634,6 +1008,7 @@ impl Host {
                 .value32()
                 .is_some_and(|mut v| v.any(|a| a == self.atoms.above)),
             restore: None,
+            hints,
         };
         self.known.insert(w, m);
         self.order.push(w);
@@ -679,10 +1054,17 @@ impl Host {
         };
         if m.minimized {
             m.minimized = false;
-            tolerant(self.c.map_window(m.client)?.check())?;
-            tolerant(self.c.map_window(m.frame)?.check())?;
+            if !tolerant(self.c.map_window(m.client)?.check())?
+                || !tolerant(self.c.map_window(m.frame)?.check())?
+            {
+                self.remove(w, false)?;
+                return Ok(());
+            }
             self.known.insert(w, m);
             self.window_state(m)?;
+            self.sync_shelf()?;
+            // Reflow may have updated a maximized client's dimensions.
+            m = self.known.get(&w).copied().unwrap_or(m);
         }
         if raise {
             tolerant(
@@ -694,6 +1076,7 @@ impl Host {
                     .check(),
             )?;
             self.enforce_above(w)?;
+            self.raise_shelf()?;
         }
         if self.active == Some(w) {
             return Ok(());
@@ -744,6 +1127,7 @@ impl Host {
             tolerant(self.c.delete_property(w, self.atoms.state)?.check())?;
         }
         tolerant(self.c.destroy_window(m.frame)?.check())?;
+        self.sync_shelf()?;
         if self.active == Some(w) {
             self.active = None;
             self.activate_visible()?;
@@ -763,10 +1147,10 @@ impl Host {
                 m.y = i32::from(e.y) - self.top;
             }
             if e.value_mask.contains(ConfigWindow::WIDTH) {
-                m.w = e.width.clamp(80, 4000);
+                m.w = m.hints.width.constrain(i32::from(e.width));
             }
             if e.value_mask.contains(ConfigWindow::HEIGHT) {
-                m.h = e.height.clamp(32, 4000);
+                m.h = m.hints.height.constrain(i32::from(e.height));
             }
             let stack = e
                 .value_mask
@@ -821,8 +1205,7 @@ impl Host {
     fn apply_geometry(&mut self, mut m: Managed, stack: Option<StackMode>) -> R<()> {
         m.x = m.x.clamp(-15000, 15000);
         m.y = m.y.clamp(-15000, 15000);
-        m.w = m.w.clamp(80, 4000);
-        m.h = m.h.clamp(32, 4000);
+        (m.w, m.h) = m.hints.constrain(i32::from(m.w), i32::from(m.h));
         let (fw, fh) = self.dimensions(m.w, m.h);
         let mut aux = ConfigureWindowAux::new()
             .x(m.x)
@@ -837,6 +1220,7 @@ impl Host {
         }
         if stack.is_some() {
             self.enforce_above(m.client)?;
+            self.raise_shelf()?;
         }
         if !tolerant(
             self.c
@@ -894,6 +1278,7 @@ impl Host {
         // Hide only the frame. The client remains mapped under it, retaining
         // server resources and avoiding a false client withdrawal.
         tolerant(self.c.unmap_window(m.frame)?.check())?;
+        self.sync_shelf()?;
         if self.active == Some(w) {
             self.active = None;
             self.activate_visible()?;
@@ -910,14 +1295,11 @@ impl Host {
             return Ok(());
         }
         if want {
-            let g = self.c.get_geometry(self.root)?.reply()?;
-            let vw = (i32::from(g.width) - self.left - self.right).clamp(80, 4000) as u16;
-            let vh = (i32::from(g.height) - self.top - self.bottom).clamp(32, 4000) as u16;
+            if m.hints.fixed() {
+                return Ok(());
+            }
             m.restore = Some(m.geometry());
-            m.x = 0;
-            m.y = 0;
-            m.w = vw;
-            m.h = vh;
+            m.set_geometry(self.max_geometry(m.hints));
         } else if let Some(saved) = m.restore.take() {
             m.set_geometry(saved);
         }
@@ -998,6 +1380,14 @@ impl Host {
             } else if x >= fw - cx {
                 e.right = true;
             }
+        }
+        if m.hints.width.fixed() {
+            e.left = false;
+            e.right = false;
+        }
+        if m.hints.height.fixed() {
+            e.top = false;
+            e.bottom = false;
         }
         e
     }
@@ -1103,18 +1493,18 @@ impl Host {
             DragKind::Resize(edges) => {
                 let mut new = g;
                 if edges.left {
-                    let w = (i32::from(g.w) - dx).clamp(80, 4000);
+                    let w = i32::from(m.hints.width.constrain(i32::from(g.w) - dx));
                     new.x = g.x + i32::from(g.w) - w;
                     new.w = w as u16;
                 } else if edges.right {
-                    new.w = (i32::from(g.w) + dx).clamp(80, 4000) as u16;
+                    new.w = m.hints.width.constrain(i32::from(g.w) + dx);
                 }
                 if edges.top {
-                    let h = (i32::from(g.h) - dy).clamp(32, 4000);
+                    let h = i32::from(m.hints.height.constrain(i32::from(g.h) - dy));
                     new.y = g.y + i32::from(g.h) - h;
                     new.h = h as u16;
                 } else if edges.bottom {
-                    new.h = (i32::from(g.h) + dy).clamp(32, 4000) as u16;
+                    new.h = m.hints.height.constrain(i32::from(g.h) + dy);
                 }
                 m.set_geometry(new);
                 self.apply_geometry(m, None)?;
@@ -1183,12 +1573,29 @@ impl Host {
                 }
                 Event::ConfigureRequest(e) => self.configure(e)?,
                 Event::Expose(e) if e.count == 0 => {
-                    if let Some(w) = self.client(e.window) {
+                    if e.window == self.shelf.window {
+                        self.draw_shelf()?;
+                    } else if let Some(w) = self.client(e.window) {
                         self.draw(w)?;
                     }
                 }
                 Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_NAME) => {
-                    self.draw(e.window)?
+                    self.draw(e.window)?;
+                    if self.known.get(&e.window).is_some_and(|m| m.minimized) {
+                        self.draw_shelf()?;
+                    }
+                }
+                Event::PropertyNotify(e)
+                    if e.atom == u32::from(AtomEnum::WM_NORMAL_HINTS)
+                        && self.known.contains_key(&e.window) =>
+                {
+                    self.update_hints(e.window)?;
+                }
+                Event::ConfigureNotify(e) if e.window == self.root => {
+                    self.sync_shelf()?;
+                }
+                Event::ButtonPress(e) if e.event == self.shelf.window => {
+                    self.shelf_press(e)?;
                 }
                 Event::ButtonPress(e) if self.known.contains_key(&e.event) => {
                     let result = self.activate(e.event, true);

@@ -1,6 +1,8 @@
 //! SysEdit local scratch-document host. No host system file reads/writes.
 #[path = "packager_ui.rs"]
 mod ui;
+#[path = "file_edit_viewport.rs"]
+mod viewport;
 use std::path::Path;
 use ui::{bounds, control_id, draw_dialog, validate_dialog, Edit, Window, R};
 use win31_linux::{
@@ -268,6 +270,7 @@ fn find_dialog(src: &Path, parent: u32, s: &mut Session) -> R<()> {
     let res = read_dialog(src.join("messages/usa/SYSEDIT.RC"), "IDD_FIND")?;
     validate_dialog(&res)?;
     let w = Window::new(&res.caption, (res.rect.w * 2, res.rect.h * 2), Some(parent))?;
+    viewport::hints(&w.conn, w.xid, (w.w, w.h), Some((w.w, w.h)))?;
     s.init_dialog()?;
     println!("SYSEDIT_FIND_OPEN");
     while !s.state().done {
@@ -315,7 +318,51 @@ fn find_dialog(src: &Path, parent: u32, s: &mut Session) -> R<()> {
     s.report();
     Ok(())
 }
-fn draw_main(w: &Window, menu: &State, s: &Session) -> R<()> {
+#[derive(Default)]
+struct View {
+    top: usize,
+    left: usize,
+}
+impl View {
+    fn rows(w: &Window) -> usize {
+        (w.h.saturating_sub(60) as usize / 18).max(1)
+    }
+    fn cols(w: &Window) -> usize {
+        (w.w.saturating_sub(20) as usize / 6).max(1)
+    }
+    fn ensure(&mut self, w: &Window, h: &Host) {
+        let lines = h.line_starts();
+        let row = h.line_at(h.sel.1);
+        let col = h.sel.1.saturating_sub(lines[row]);
+        let (rows, cols) = (Self::rows(w), Self::cols(w));
+        self.top = self.top.min(lines.len().saturating_sub(rows));
+        if row < self.top {
+            self.top = row;
+        }
+        if row >= self.top + rows {
+            self.top = row + 1 - rows;
+        }
+        if col < self.left {
+            self.left = col;
+        }
+        if col >= self.left + cols {
+            self.left = col + 1 - cols;
+        }
+        self.left = self.left.min(col.saturating_sub(cols - 1));
+    }
+    fn hit(&self, h: &Host, row: usize, col: usize) -> usize {
+        let lines = h.line_starts();
+        let Some(&start) = lines.get(row) else {
+            return h.len;
+        };
+        let end = lines
+            .get(row + 1)
+            .map(|n| n.saturating_sub(1))
+            .unwrap_or(h.len);
+        (start + col).min(end)
+    }
+}
+fn draw_main(w: &Window, menu: &State, s: &Session, view: &View) -> R<()> {
     let h = s.state();
     w.clear()?;
     w.fill(
@@ -328,44 +375,57 @@ fn draw_main(w: &Window, menu: &State, s: &Session) -> R<()> {
         w.white,
     )?;
     let lines = h.line_starts();
-    let selected_line = h.line_at(h.sel.0);
-    let rows = w.h.saturating_sub(60) as usize / 18;
-    let offset = selected_line.saturating_sub(rows.saturating_sub(1));
-    let shown = w.w.saturating_sub(20) as usize / 6;
-    for (row, &start) in lines.iter().skip(offset).take(rows).enumerate() {
+    let shown = View::cols(w);
+    let write = |x: i16, y: i16, text: &[u8], color: u32| -> R<()> {
+        for (i, chunk) in text.chunks(250).enumerate() {
+            w.text(
+                x + (i * 250 * 6) as i16,
+                y,
+                std::str::from_utf8(chunk).unwrap_or(""),
+                color,
+                250,
+            )?;
+        }
+        Ok(())
+    };
+    for (row, &start) in lines.iter().skip(view.top).take(View::rows(w)).enumerate() {
         let end = h.buf[start..h.len]
             .iter()
             .position(|&b| b == b'\n')
             .map(|n| start + n)
             .unwrap_or(h.len);
+        let start = (start + view.left).min(end);
         let end = end.min(start + shown);
         let y = 36 + row as i16 * 18;
-        let (s, e) = h.sel;
-        let sel_start = s.max(start).min(end);
-        let sel_end = e.max(start).min(end);
-        let text = |a, b| std::str::from_utf8(&h.buf[a..b]).unwrap_or("");
-        w.text(10, y + 12, text(start, sel_start), w.ink, shown)?;
-        if sel_end > sel_start {
-            let x = 10 + 6 * (sel_start - start) as i16;
-            let width = 6 * (sel_end - sel_start) as u16;
+        let (a, b) = h.sel;
+        let sa = a.max(start).min(end);
+        let sb = b.max(start).min(end);
+        write(10, y + 12, &h.buf[start..sa], w.ink)?;
+        if sb > sa {
+            let x = 10 + 6 * (sa - start) as i16;
             w.fill(
                 Rect {
                     x,
                     y,
-                    w: width,
+                    w: 6 * (sb - sa) as u16,
                     h: 16,
                 },
                 w.highlight,
             )?;
-            w.text(x, y + 12, text(sel_start, sel_end), w.white, shown)?;
+            write(x, y + 12, &h.buf[sa..sb], w.white)?;
         }
-        w.text(
-            10 + 6 * (sel_end - start) as i16,
-            y + 12,
-            text(sel_end, end),
-            w.ink,
-            shown,
-        )?;
+        write(10 + 6 * (sb - start) as i16, y + 12, &h.buf[sb..end], w.ink)?;
+        if a == b && a >= start && a <= end {
+            w.fill(
+                Rect {
+                    x: 10 + 6 * (a - start) as i16,
+                    y,
+                    w: 1,
+                    h: 16,
+                },
+                w.ink,
+            )?;
+        }
     }
     w.text(
         8,
@@ -375,7 +435,7 @@ fn draw_main(w: &Window, menu: &State, s: &Session) -> R<()> {
             h.sel.0, h.sel.1, h.alerts
         ),
         w.ink,
-        90,
+        w.w.saturating_sub(16) as usize / 6,
     )?;
     w.menu(menu)
 }
@@ -386,8 +446,10 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
         "IDMULTIPAD",
     )?);
     let mut w = Window::new("SysEdit - isolated scratch editor", (640, 360), None)?;
+    viewport::hints(&w.conn, w.xid, (260, 160), None)?;
+    let mut view = View::default();
     loop {
-        draw_main(&w, &menu, &s)?;
+        draw_main(&w, &menu, &s, &view)?;
         if smoke {
             w.conn.get_geometry(w.xid)?.reply()?;
             println!("SYSEDIT_X11_SMOKE_OK");
@@ -397,17 +459,33 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
             Event::ConfigureNotify(e) if e.window == w.xid => {
                 w.w = e.width;
                 w.h = e.height;
+                view.ensure(&w, s.state());
+            }
+            Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
+                if !menu.is_open() {
+                    let max = s.state().line_starts().len().saturating_sub(View::rows(&w));
+                    view.top = if e.detail == 4 {
+                        view.top.saturating_sub(3)
+                    } else {
+                        (view.top + 3).min(max)
+                    };
+                }
             }
             Event::ButtonPress(e) if e.detail == 1 => match menu.click(e.event_x, e.event_y) {
                 Action::Command(c) => match c.as_str() {
-                    "IDM_SEARCHFIND" => find_dialog(src, w.xid, &mut s)?,
+                    "IDM_SEARCHFIND" => {
+                        find_dialog(src, w.xid, &mut s)?;
+                        view.ensure(&w, s.state());
+                    }
                     "IDM_SEARCHNEXT" => {
                         s.repeat(false)?;
                         s.report();
+                        view.ensure(&w, s.state());
                     }
                     "IDM_SEARCHPREV" => {
                         s.repeat(true)?;
                         s.report();
+                        view.ensure(&w, s.state());
                     }
                     "IDM_EDITSELECT" => {
                         let len = s.state().len;
@@ -419,6 +497,17 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
                     "IDM_FILEEXIT" => break,
                     _ => println!("SYSEDIT_UNPORTED_COMMAND {c}"),
                 },
+                Action::None
+                    if !menu.is_open()
+                        && e.event_y >= 36
+                        && e.event_y < (w.h.saturating_sub(25)) as i16 =>
+                {
+                    let row = view.top + ((e.event_y - 36) / 18) as usize;
+                    let col = view.left + ((e.event_x - 7).max(0) / 6) as usize;
+                    let pos = view.hit(s.state(), row, col);
+                    s.state_mut().sel = (pos, pos);
+                    view.ensure(&w, s.state());
+                }
                 _ => {}
             },
             Event::KeyPress(e) => {
@@ -440,6 +529,24 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
                         s.repeat(true)?;
                         s.report();
                     } // F4
+                    0xff51 | 0xff53 | 0xff52 | 0xff54 | 0xff50 | 0xff57 | 0xff55 | 0xff56 => {
+                        let h = s.state();
+                        let pos = h.sel.1;
+                        let lines = h.line_starts();
+                        let row = h.line_at(pos);
+                        let col = pos - lines[row];
+                        let dest = match k {
+                            0xff51 => pos.saturating_sub(1),
+                            0xff53 => (pos + 1).min(h.len),
+                            0xff52 => view.hit(h, row.saturating_sub(1), col),
+                            0xff54 => view.hit(h, (row + 1).min(lines.len() - 1), col),
+                            0xff50 => lines[row],
+                            0xff57 => view.hit(h, row, h.len),
+                            0xff55 => view.hit(h, row.saturating_sub(View::rows(&w)), col),
+                            _ => view.hit(h, (row + View::rows(&w)).min(lines.len() - 1), col),
+                        };
+                        s.state_mut().sel = (dest, dest);
+                    }
                     0xff08 => s.state_mut().replace(None),
                     0xff0d => s.state_mut().replace(Some(b'\n')),
                     0x61 if ctrl => {
@@ -449,6 +556,7 @@ fn gui(src: &Path, ids: Ids, smoke: bool) -> R<()> {
                     0x20..=0x7e if !ctrl => s.state_mut().replace(Some(k as u8)),
                     _ => {}
                 }
+                view.ensure(&w, s.state());
             }
             Event::ClientMessage(e) if w.is_close(&e) => break,
             Event::DestroyNotify(e) if e.window == w.xid => break,

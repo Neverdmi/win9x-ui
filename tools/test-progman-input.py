@@ -27,6 +27,7 @@ query = bind(x, 'XQueryTree', [P,U,C.POINTER(U),C.POINTER(U),C.POINTER(P),C.POIN
 fetch = bind(x, 'XFetchName', [P,U,C.POINTER(P)])
 free = bind(x, 'XFree', [P])
 focus = bind(x, 'XSetInputFocus', [P,U,I,U])
+resize = bind(x, 'XResizeWindow', [P,U,UI,UI])
 sync = bind(x, 'XSync', [P,I])
 close = bind(x, 'XCloseDisplay', [P])
 keycode = bind(x, 'XKeysymToKeycode', [P,U], UI)
@@ -113,6 +114,17 @@ with tempfile.TemporaryDirectory(prefix='winui-progman-') as td:
         assert marker.read_text() == '1\n1\n'
         send(0xff1b)
         assert proc.poll() is None
+        # Expand to six icon columns without changing icon identity or launches.
+        resize(d,w,640,300);sync(d,0);time.sleep(.2)
+        click(450,58);click(450,58)
+        wait(lambda: marker.read_text()=='1\n1\n4\n')
+        # Shrink to a two-column viewport. Wheel and click target the bottom
+        # icon in the reflowed layout, rather than the pre-resize hit geometry.
+        resize(d,w,300,180);sync(d,0);time.sleep(.2)
+        point(100,100);button(d,5,1,0);button(d,5,0,0);sync(d,0);time.sleep(.15)
+        click(50,139);click(50,139)
+        wait(lambda:marker.read_text()=='1\n1\n4\n4\n')
+        print('PROGMAN_RESIZE_SCROLL_PASS wider reflow and narrow scroll launch')
         print('PROGMAN_MOUSE_KEYBOARD_PASS escape, right/enter, hover does not launch, File/Open, disabled unmapped command')
     finally:
         proc.terminate()

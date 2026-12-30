@@ -14,7 +14,7 @@ def bind(name,args,ret=I):
     f=getattr(x,name);f.argtypes=args;f.restype=ret;return f
 op=bind("XOpenDisplay",[C.c_char_p],P);rootfn=bind("XDefaultRootWindow",[P],U)
 create=bind("XCreateSimpleWindow",[P,U,I,I,UI,UI,UI,U,U],U)
-store=bind("XStoreName",[P,U,C.c_char_p]);mapw=bind("XMapWindow",[P,U]);destroy=bind("XDestroyWindow",[P,U])
+store=bind("XStoreName",[P,U,C.c_char_p]);mapw=bind("XMapWindow",[P,U]);destroy=bind("XDestroyWindow",[P,U]);resize=bind("XResizeWindow",[P,U,UI,UI])
 query=bind("XQueryTree",[P,U,C.POINTER(U),C.POINTER(U),C.POINTER(P),C.POINTER(UI)])
 geom=bind("XGetGeometry",[P,U,C.POINTER(U),C.POINTER(I),C.POINTER(I)]+[C.POINTER(UI)]*4)
 focus=bind("XGetInputFocus",[P,C.POINTER(U),C.POINTER(I)])
@@ -217,11 +217,15 @@ with tempfile.TemporaryDirectory(prefix="winui-wm-qa-") as td:
                 above=atom(display,b"_NET_WM_STATE_ABOVE",0)
                 assert above in property32(task_id,b"_NET_WM_STATE")
                 assert stack().index(tf)>stack().index(fb)
+                # Task List now expands its list area and anchors both rows
+                # of original command buttons to the bottom after resizing.
+                resize(display,task_id,500,350);sync(display,0)
+                wait(lambda:geometry(task_id)[2:]==(500,350),"Task List resized")
                 tx,ty,_,_=geometry(tf);cx,cy,_,_=geometry(task_id)
-                click(tx+cx+250,ty+cy+150) # original Cancel button
+                click(tx+cx+370,ty+cy+286) # reflowed Cancel button
                 wait(lambda:task.poll() is not None,"Task Manager mouse Cancel")
                 assert task.returncode==0
-                print("TASKMAN_MOUSE_PASS hover retains focus, click changes focus, original topmost preserved, actual Cancel")
+                print("TASKMAN_MOUSE_PASS hover retains focus, click changes focus, original topmost preserved, actual resized Cancel")
             finally:
                 if task.poll() is None:task.terminate()
                 out,err=task.communicate(timeout=5)
@@ -247,6 +251,89 @@ with tempfile.TemporaryDirectory(prefix="winui-wm-qa-") as td:
                 out,err=task.communicate(timeout=5)
                 if out:print(out)
                 if err:print(err,file=sys.stderr)
+        # The shelf is private WM UI, never a managed application itself.
+        shelf=property32(root,b"_WINUI_MINIMIZED_SHELF")[0]
+        assert shelf not in property32(root,b"_NET_CLIENT_LIST") and is_mapped(shelf)==0
+        click(430,140);wait(lambda:selected()==b,"focus b before shelf test")
+        chord(SUPER,DOWN);wait(lambda:property32(shelf,b"_WINUI_MINIMIZED_WINDOWS")==[b],"shelf first tile")
+        click(50,65);wait(lambda:selected()==a,"focus a before second tile")
+        chord(SUPER,DOWN);wait(lambda:property32(shelf,b"_WINUI_MINIMIZED_WINDOWS")==[a,b],"shelf two ordered tiles")
+        sx,sy,sw,sh=geometry(shelf)
+        assert (sx,sw)==(0,rw) and sy+sh==rh and sh>20 and is_mapped(shelf)==2
+        assert stack()[-1]==shelf
+        if capture:=os.environ.get("WINUI_SHELF_SCREENSHOT"):
+            image=bind("XGetImage",[P,U,I,I,UI,UI,U,I],P)
+            pixel=bind("XGetPixel",[P,I,I],U)
+            delimage=bind("XDestroyImage",[P])
+            im=image(display,root,0,0,rw,rh,(1<<64)-1,2);assert im
+            try:
+                raster=bytearray()
+                for y in range(rh):
+                    for x1 in range(rw):
+                        px=pixel(im,x1,y);raster.extend(((px>>16)&255,(px>>8)&255,px&255))
+                pathlib.Path(capture).write_bytes(f"P6\n{rw} {rh}\n255\n".encode()+raster)
+            finally:delimage(im)
+        click(45,sy+sh//2);wait(lambda:selected()==a and is_mapped(fa)==2 and property32(shelf,b"_WINUI_MINIMIZED_WINDOWS")==[b],"click shelf tile restores a")
+        chord(SUPER,UP);wait(lambda:geometry(fa)==(0,0,rw,rh-sh),"maximized client reserves existing shelf")
+        assert stack()[-1]==shelf
+        click(45,sy+sh//2);wait(lambda:selected()==b and is_mapped(fb)==2 and is_mapped(shelf)==0 and not property32(shelf,b"_WINUI_MINIMIZED_WINDOWS"),"last tile restores b and hides shelf")
+        wait(lambda:geometry(fa)==(0,0,rw,rh),"maximized client regains freed work area")
+        click(70,12);wait(lambda:selected()==a,"focus maximized a")
+        chord(SUPER,UP);wait(lambda:geometry(fa)==resized,"normal geometry unchanged by shelf reflow")
+
+        # A fixed-size client cannot be resized from either the WM frame or a
+        # client configure request; programmatic live hint updates work too.
+        def size_hints(w,minw,minh,maxw,maxh,incw=1,inch=1):
+            hints=(U*18)();hints[0]=(1<<4)|(1<<5)|(1<<6)|(1<<8)
+            hints[5],hints[6],hints[7],hints[8]=minw,minh,maxw,maxh
+            hints[9],hints[10]=incw,inch;hints[15]=0;hints[16]=0
+            prop(display,w,atom(display,b"WM_NORMAL_HINTS",0),atom(display,b"WM_SIZE_HINTS",0),32,0,C.cast(hints,P),18);sync(display,0)
+        fixed=create(display,root,600,150,180,110,0,0,0xc0c0c0);store(display,fixed,b"Fixed dialog")
+        size_hints(fixed,180,110,180,110);mapw(display,fixed);sync(display,0)
+        ff=wait(lambda:parent(fixed),"fixed dialog adopted")
+        wait(lambda:selected()==fixed,"fixed focused");original=geometry(ff)
+        assert geometry(fixed)[2:]==(180,110)
+        fx,fy,fw,fh=original;point(fx+fw-2,fy+fh-2);button(True);point(fx+fw+50,fy+fh+45);button(False)
+        assert geometry(ff)==original
+        resize(display,fixed,240,160);sync(display,0);time.sleep(.2);assert geometry(fixed)[2:]==(180,110)
+        chord(SUPER,UP);assert geometry(ff)==original and atom(display,b"_NET_WM_STATE_MAXIMIZED_HORZ",0) not in property32(fixed,b"_NET_WM_STATE")
+        size_hints(fixed,140,90,260,170,10,5);time.sleep(.2)
+        resize(display,fixed,243,131);sync(display,0);wait(lambda:geometry(fixed)[2:]==(240,130),"client resize snapped to live increments")
+        normal_hint=geometry(ff);fx,fy,fw,fh=normal_hint
+        point(fx+1,fy+1);button(True);point(fx-80,fy-100);button(False)
+        wait(lambda:geometry(fixed)[2:]==(260,170),"hinted mouse resize clamps max")
+        gx,gy,gw,gh=geometry(ff);assert gx+gw==fx+fw and gy+gh==fy+fh
+        resize(display,fixed,1,1);sync(display,0);wait(lambda:geometry(fixed)[2:]==(140,90),"minimum client size respected")
+        before_max=geometry(ff);chord(SUPER,UP);wait(lambda:geometry(fixed)[2:]==(260,170) and geometry(ff)[:2]==(0,0),"hinted maximize respects max")
+        chord(SUPER,UP);wait(lambda:geometry(ff)==before_max,"hinted restore")
+        destroy(display,fixed);sync(display,0);wait(lambda:fixed not in property32(root,b"_NET_CLIENT_LIST"),"fixed fixture removed")
+
+        # More tiles than fit on one page. Navigate by the right arrow and
+        # restore a visible tile by real pointer click; destroying a minimized
+        # client removes the stale tile without requiring it to be restored.
+        many=[]
+        n=max(12,rw//100+4)
+        for i in range(n):
+            w=create(display,root,120,200,160,100,0,0,0xc0c0c0)
+            store(display,w,("Minimized fixture %02d"%i).encode());mapw(display,w);sync(display,0)
+            f=wait(lambda:parent(w),"overflow fixture adopted")
+            wait(lambda:selected()==w,"overflow fixture focused")
+            chord(SUPER,DOWN);wait(lambda:is_mapped(f)==0,"overflow fixture minimized")
+            many.append(w)
+        wait(lambda:property32(shelf,b"_WINUI_MINIMIZED_WINDOWS")==many,"overflow complete list")
+        first_page=property32(shelf,b"_WINUI_SHELF_VISIBLE")
+        assert 0<len(first_page)<len(many) and first_page[0]==many[0]
+        sx,sy,sw,sh=geometry(shelf)
+        click(rw-14,sy+sh//2)
+        second_page=wait(lambda:(v if v and v[0]!=first_page[0] else None) if (v:=property32(shelf,b"_WINUI_SHELF_VISIBLE")) else None,"shelf next page")
+        chosen=second_page[0]
+        click(50,sy+sh//2);wait(lambda:selected()==chosen and chosen not in property32(shelf,b"_WINUI_MINIMIZED_WINDOWS"),"second-page tile click restores correct client")
+        remaining=property32(shelf,b"_WINUI_MINIMIZED_WINDOWS");stale=remaining[-1]
+        destroy(display,stale);sync(display,0);wait(lambda:stale not in property32(shelf,b"_WINUI_MINIMIZED_WINDOWS") and stale not in property32(root,b"_NET_CLIENT_LIST"),"destroyed minimized client removes tile")
+        for w in many:
+            if w!=stale:destroy(display,w)
+        sync(display,0);wait(lambda:not property32(shelf,b"_WINUI_MINIMIZED_WINDOWS") and is_mapped(shelf)==0,"shelf hides after cleanup")
+        print("WM_SHELF_HINTS_PASS two tiles, restore by click, maximize work area, fixed/min/max/increment hints, live hints, overflow and stale cleanup")
         destroy(display,a);destroy(display,b);sync(display,0)
         print("WM_MODERN_X11_PASS original min/max/restore, edges/corners, hidden restore, double-click, four default bindings, live reload + duplicate fallback, explicit launcher argv")
     finally:

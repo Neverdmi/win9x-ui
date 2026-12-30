@@ -23,5 +23,10 @@ jobs:
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-progman-input.py "$PWD/target/release/progman-group"
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-notepad-input.py "$PWD/target/release/accessory-notepad"
       - run: python3 tools/test-winfile-modern.py "$PWD/local-original/core/shell/winfile" "$PWD/target/release/winfile-native"
-      - run: xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' python3 tools/test-rust-desktop.py "$PWD/target/release"
+      - run: xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' python3 tools/test-rust-desktop.py "$PWD/target/release" --resize
       - run: xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 tools/test-pbrush-recorder-rust.py "$PWD/local-original" "$PWD/target/release/pbrush-native" "$PWD/target/release/recorder-native"
+      - run: xvfb-run -a -s '-screen 0 1600x1200x24 -nolisten tcp' python3 tools/test-games-resize.py "$PWD/target/release"
+      - run: xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' python3 tools/test-classic-resize.py "$PWD/target/release" "$PWD/local-original"
+      - run: xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 tools/test-paint-recorder-wallpaper-resize.py "$PWD/local-original" "$PWD/target/release/pbrush-native" "$PWD/target/release/recorder-native" "$PWD/target/release/wallpaper-native"
+      - run: python3 tools/test-write-sysedit-resize.py "$PWD/local-original" "$PWD/target/release"
+      - run: xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 tools/test-resize-settings-misc.py "$PWD/local-original" "$PWD/target/release"

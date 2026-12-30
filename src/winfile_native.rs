@@ -21,6 +21,8 @@ use winfile_tree::Tree;
 #[path = "winfile_details.rs"]
 mod winfile_details;
 use winfile_details::ViewIds;
+#[path = "file_edit_viewport.rs"]
+mod viewport;
 #[path = "winfile_fs.rs"]
 mod winfile_fs;
 use winfile_fs::{Object, Operation, Plan};
@@ -526,6 +528,11 @@ impl Ui {
             c.change_property32(PropMode::REPLACE, w, state, AtomEnum::ATOM, &[modal])?
                 .check()?;
         }
+        if size.is_some() {
+            viewport::hints(&c, w, (width, height), Some((width, height)))?;
+        } else {
+            viewport::hints(&c, w, (320, 220), None)?;
+        }
         c.map_window(w)?.check()?;
         c.flush()?;
         Ok(Self {
@@ -561,6 +568,9 @@ impl Ui {
         Ok(())
     }
     fn text(&self, x: i16, y: i16, s: &str, pixel: u32) -> R<()> {
+        if x < 0 || y < 0 || x as u16 >= self.width || y as u16 >= self.height {
+            return Ok(());
+        }
         let bytes = s
             .chars()
             .map(|c| {
@@ -570,14 +580,18 @@ impl Ui {
                     b'?'
                 }
             })
-            .take(254)
+            .take(self.width.saturating_sub(x as u16) as usize / 6)
             .collect::<Vec<_>>();
-        let mut data = vec![bytes.len() as u8, 0];
-        data.extend(bytes);
         self.c
             .change_gc(self.gc, &ChangeGCAux::new().foreground(pixel))?
             .check()?;
-        self.c.poly_text8(self.w, self.gc, x, y, &data)?.check()?;
+        for (i, chunk) in bytes.chunks(250).enumerate() {
+            let mut data = vec![chunk.len() as u8, 0];
+            data.extend_from_slice(chunk);
+            self.c
+                .poly_text8(self.w, self.gc, x + (i * 250 * 6) as i16, y, &data)?
+                .check()?;
+        }
         Ok(())
     }
     fn visible_lines(&self) -> usize {
@@ -585,7 +599,7 @@ impl Ui {
     }
     fn tree_width(&self, panes: Panes) -> u16 {
         match panes {
-            Panes::Both => (self.width / 3).min(220),
+            Panes::Both => (self.width / 3).min(220 + self.width.saturating_sub(800) / 4),
             Panes::Tree => self.width.saturating_sub(8),
             Panes::Directory => 0,
         }
@@ -992,7 +1006,7 @@ impl Ui {
     fn modal_rect(&self, preview: bool) -> Rect {
         let w = self.width.saturating_sub(20).min(550);
         let h = if preview {
-            self.height.saturating_sub(36).max(100)
+            self.height.saturating_sub(36)
         } else {
             174.min(self.height.saturating_sub(20))
         };
@@ -1340,6 +1354,22 @@ fn gui(source: &Path, mut list: List, smoke: bool) -> R<()> {
             Event::ConfigureNotify(e) if e.window == ui.w => {
                 ui.width = e.width;
                 ui.height = e.height;
+                let count = ui.visible_lines().max(1);
+                list.offset = list.offset.min(list.ordered.len().saturating_sub(count));
+                tree.offset = tree.offset.min(tree.visible.len().saturating_sub(count));
+                if let Some(idx) = list.selected {
+                    if idx < list.offset {
+                        list.offset = idx;
+                    } else if idx >= list.offset + count {
+                        list.offset = idx + 1 - count;
+                    }
+                }
+                if let Some(Modal::Preview { lines, offset, .. }) = &mut controls.modal {
+                    let r = ui.modal_rect(true);
+                    let count = (r.h.saturating_sub(70) / 14).max(1) as usize;
+                    *offset = (*offset).min(lines.len().saturating_sub(count));
+                }
+                last_click = None;
             }
             Event::ClientMessage(e)
                 if e.type_ == ui.wm_protocols && e.data.as_data32()[0] == ui.wm_delete =>
@@ -1467,7 +1497,10 @@ fn gui(source: &Path, mut list: List, smoke: bool) -> R<()> {
                             }
                             Action::None if !was_open => {
                                 let y = e.event_y - (BAR_H as i16 + 20 + ROW_HEIGHT);
-                                if y >= 0 && e.event_y < (ui.height.saturating_sub(24)) as i16 {
+                                if y >= 0
+                                    && ((y / ROW_HEIGHT) as usize) < ui.visible_lines()
+                                    && e.event_y < (ui.height.saturating_sub(24)) as i16
+                                {
                                     if tree_area {
                                         let idx = tree.offset + (y / ROW_HEIGHT) as usize;
                                         if let Some(&i) = tree.visible.get(idx) {

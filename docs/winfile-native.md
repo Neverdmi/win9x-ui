@@ -28,3 +28,5 @@ python3 tools/test-winfile-modern.py /path/to/winfile "target/release/winfile-na
 ```
 
 Limitations: 8192 directory entries per scan, 1024 cached tree nodes, 32 tree nesting levels, bounded recursive directory copy (64 depth, 8192 nodes, 4 GiB), 64 KiB file preview, original 32-bit length comparator and DOS dates based on UTC. The stock X11 core font substitutes non-ASCII glyphs but selected filesystem paths retain native filename bytes. DOS drive formatting, networking, association dialogs, original toolbar/MDI frame, original icons, recursive expand-all and Help viewer remain unported.
+
+The file list and tree use actual client dimensions, clamp visible offsets after resizing, and reposition the path bar and previews. Properties/Details retain fixed-size resource dialog hints.

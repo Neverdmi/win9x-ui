@@ -35,6 +35,7 @@ def test(src,binary,display):
     x.XQueryTree.argtypes=[C.c_void_p,C.c_ulong,C.POINTER(C.c_ulong),C.POINTER(C.c_ulong),C.POINTER(C.POINTER(C.c_ulong)),C.POINTER(C.c_uint)]
     x.XFetchName.argtypes=[C.c_void_p,C.c_ulong,C.POINTER(C.c_char_p)]
     x.XSetInputFocus.argtypes=[C.c_void_p,C.c_ulong,C.c_int,C.c_ulong]
+    x.XResizeWindow.argtypes=[C.c_void_p,C.c_ulong,C.c_uint,C.c_uint]
     x.XKeysymToKeycode.argtypes=[C.c_void_p,C.c_ulong];x.XKeysymToKeycode.restype=C.c_ubyte
     x.XGetKeyboardMapping.argtypes=[C.c_void_p,C.c_ubyte,C.c_int,C.POINTER(C.c_int)]
     x.XGetKeyboardMapping.restype=C.POINTER(C.c_ulong)
@@ -54,12 +55,12 @@ def test(src,binary,display):
             legacy=root/"session";legacy.mkdir();(legacy/"files").mkdir()
             for n in ("Main.grp","Main.launch.tsv","session.tsv"):(legacy/n).touch()
             env=dict(os.environ,DISPLAY=display,HOME=str(home))
-            log=root/"log";proc=None
+            log=root/"log";proc=None;window_id=0
             def contents():return log.read_text(errors="replace") if log.exists() else ""
             def count(s):return contents().count(s)
             def await_new(s,n):wait(lambda:count(s)>n,s)
             def start(args):
-                nonlocal proc
+                nonlocal proc,window_id
                 with log.open("w") as f:
                     proc=subprocess.Popen([str(binary),str(src),*args],stdout=f,stderr=f,env=env)
                 wait(lambda:"WINFILE_OPEN " in contents(),"startup path")
@@ -77,7 +78,8 @@ def test(src,binary,display):
                         if children:x.XFree(children)
                     return 0
                 wait(lambda:bool(window()),"native window")
-                x.XSetInputFocus(d,window(),1,0);x.XSync(d,0);time.sleep(.2)
+                window_id=window()
+                x.XSetInputFocus(d,window_id,1,0);x.XSync(d,0);time.sleep(.2)
             def stop():
                 nonlocal proc
                 if proc is not None:
@@ -117,6 +119,16 @@ def test(src,binary,display):
                 start([])
                 assert f"WINFILE_OPEN {home}\n" in contents()
                 nav("docs",docs)
+                # Existing navigation uses the resized path bar, not fixed
+                # screen coordinates. Shrink and expand the real window.
+                x.XResizeWindow(d,window_id,480,280);x.XSync(d,0);time.sleep(.3)
+                old=count(f"WINFILE_OPEN {home}\n");click(457,36);await_new(f"WINFILE_OPEN {home}\n",old)
+                nav("docs",docs)
+                x.XResizeWindow(d,window_id,760,560);x.XSync(d,0);time.sleep(.3)
+                old=count(f"WINFILE_OPEN {home}\n");click(658,36);await_new(f"WINFILE_OPEN {home}\n",old)
+                x.XResizeWindow(d,window_id,800,600);x.XSync(d,0);time.sleep(.3)
+                nav("docs",docs)
+                print("WINFILE_RESIZE_PATHBAR_PASS")
                 old=count(f"WINFILE_OPEN {home}\n");click(698,36);await_new(f"WINFILE_OPEN {home}\n",old)
                 old=count("WINFILE_OPEN /\n");click(735,36);await_new("WINFILE_OPEN /\n",old)
                 old=count(f"WINFILE_OPEN {home}\n");click(777,36);await_new(f"WINFILE_OPEN {home}\n",old)

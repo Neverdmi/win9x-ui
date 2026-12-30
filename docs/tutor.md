@@ -12,3 +12,5 @@ xvfb-run -a ./target/release/tutor-native local-original/apps/tutor --smoke
 ```
 
 Only resource data is loaded; no original executable code is linked.
+
+The resource-based Contents and Instructions control rectangles transform together with their click targets on resize. Topics wrap to available width and scroll via wheel or arrow/Page Up/Page Down. The minimum retains the original combined dialog geometry (574×466 for the supplied resources).

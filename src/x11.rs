@@ -116,6 +116,20 @@ impl Display {
         )?
         .check()?;
         conn.close_font(font)?.check()?;
+        // Resource dialogs have a fixed control grid. Keep them fixed instead
+        // of allowing a larger empty client or clipping their controls.
+        if size.is_some() {
+            let normal = conn.intern_atom(false, b"WM_NORMAL_HINTS")?.reply()?.atom;
+            let kind = conn.intern_atom(false, b"WM_SIZE_HINTS")?.reply()?.atom;
+            let mut hints = [0u32; 18];
+            hints[0] = (1 << 4) | (1 << 5);
+            hints[5] = u32::from(width);
+            hints[6] = u32::from(height);
+            hints[7] = hints[5];
+            hints[8] = hints[6];
+            conn.change_property32(PropMode::REPLACE, window, normal, kind, &hints)?
+                .check()?;
+        }
         conn.map_window(window)?.check()?;
         conn.flush()?;
         Ok(Self {

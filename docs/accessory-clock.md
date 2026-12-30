@@ -11,3 +11,5 @@ xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' ./target/release/accessory-c
 ```
 
 The smoke renders two times and checks X11 image readback changes, exactly 12 outlined hour markers and one inverted second hand. No original executable code is compiled.
+
+Window resizing uses actual X11 client geometry, with ICCCM minimum 64×64 and maximum 4096×4096. The dial remains centered with a square aspect ratio in both wide and tall windows.

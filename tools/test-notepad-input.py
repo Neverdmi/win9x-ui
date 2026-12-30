@@ -21,6 +21,7 @@ def bind(lib, name, args, result=I):
 op=bind(x,'XOpenDisplay',[C.c_char_p],P); rootfn=bind(x,'XDefaultRootWindow',[P],U)
 query=bind(x,'XQueryTree',[P,U,C.POINTER(U),C.POINTER(U),C.POINTER(P),C.POINTER(UI)])
 fetch=bind(x,'XFetchName',[P,U,C.POINTER(P)]); free=bind(x,'XFree',[P])
+resize=bind(x,'XResizeWindow',[P,U,UI,UI]);
 focus=bind(x,'XSetInputFocus',[P,U,I,U]); sync=bind(x,'XSync',[P,I]); close=bind(x,'XCloseDisplay',[P])
 keycode=bind(x,'XKeysymToKeycode',[P,U],UI)
 key=bind(t,'XTestFakeKeyEvent',[P,UI,I,U]); move=bind(t,'XTestFakeMotionEvent',[P,I,I,I,U]); button=bind(t,'XTestFakeButtonEvent',[P,UI,I,U])
@@ -59,7 +60,8 @@ def send(sym):
 
 with tempfile.TemporaryDirectory(prefix='winui-notepad-input-') as tmp:
     f=Path(tmp)/'fixture.txt'; out=Path(tmp)/'output.txt'
-    f.write_bytes(b'One two\r\nthree four\r\n')
+    original=b'One two\r\nthree four\r\n'+b'A'*100
+    f.write_bytes(original)
     proc=subprocess.Popen([str(Path(sys.argv[1]).resolve()),str(repo/'local-original/apps/notepad/messages/usa/NOTEPAD.RC'),'--input',str(f),'--out',str(out)])
     try:
         w=wait(locate); focus(d,w,2,0); sync(d,0)
@@ -67,10 +69,17 @@ with tempfile.TemporaryDirectory(prefix='winui-notepad-input-') as tmp:
         pt(30,39); btn(1); pt(48,39); btn(0); send(ord('x'))
         # Select column 0 of the second line by click, then navigate to End.
         pt(6,55); btn(1); btn(0); send(0xff57); send(ord('z'))
+        # Enter the long last line, move to End, shrink and edit the
+        # horizontally scrolled caret, then enlarge and click the same content.
+        pt(6,71); btn(1); btn(0); send(0xff57)
+        resize(d,w,360,200); sync(d,0); time.sleep(.25); send(ord('x'))
+        resize(d,w,760,520); sync(d,0); time.sleep(.25)
+        pt(606,71); btn(1); btn(0); send(ord('y'))
         ctrl=keycode(d,0xffe3); key(d,ctrl,1,0); send(ord('s')); key(d,ctrl,0,0); sync(d,0)
         wait(out.is_file)
-        assert out.read_bytes()==b'One x\r\nthree fourz\r\n',out.read_bytes()
-        assert f.read_bytes()==b'One two\r\nthree four\r\n'
+        assert out.read_bytes()==b'One x\r\nthree fourz\r\n'+b'A'*100+b'yx',out.read_bytes()
+        assert f.read_bytes()==original
+        print('NOTEPAD_RESIZE_VIEWPORT_PASS shrink/edit horizontal viewport, expand/click original position')
         print('NOTEPAD_POINTER_INPUT_PASS drag-selection, click caret, End, Ctrl+S')
     finally:
         proc.terminate(); proc.wait(timeout=5); close(d)

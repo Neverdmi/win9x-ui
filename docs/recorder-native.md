@@ -23,3 +23,10 @@ xvfb-run -a target/release/recorder-native local-original/apps/recorder/messages
 Proof tests cover failed allocation, discard and failed record completion,
 keep/commit, macro IDs, isolated replay, stop and cleanup. The X11 smoke test
 exercises actual resource-menu rendering and fixture result output.
+
+## Window resizing
+
+The native Recorder client supports 440×240 through 1600×1200 pixels;
+its list uses the full width and as many complete rows as fit. The color
+replay stays at the bottom. Scroll the list with the wheel; all 16 fixture
+macro slots are reachable, and the selected row stays in view after a resize.

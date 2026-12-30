@@ -1,5 +1,7 @@
 //! Native Notepad document and search operations, independent of Win16 code.
 use std::{error::Error, path::Path};
+#[path = "file_edit_viewport.rs"]
+mod viewport;
 const MAX: usize = 65535;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -266,12 +268,14 @@ pub fn run_x11(
     let delete = c.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
     c.change_property32(PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &[delete])?
         .check()?;
+    viewport::hints(&c, win, (240, 144), None)?;
     c.map_window(win)?.check()?;
     let mut state = State::new(menu);
     let mut query = String::new();
     let mut finding = false;
     let mut status = String::new();
     let mut top_line = 0usize;
+    let mut left_column = 0usize;
     let mut drag_anchor = None;
     let draw = |w: u16,
                 h: u16,
@@ -280,7 +284,8 @@ pub fn run_x11(
                 query: &str,
                 finding: bool,
                 status: &str,
-                top_line: usize|
+                top_line: usize,
+                left_column: usize|
      -> Result<()> {
         c.change_property8(
             PropMode::REPLACE,
@@ -315,19 +320,24 @@ pub fn run_x11(
             Ok(())
         };
         let txt = |x: i16, y: i16, s: &[u8], fg: u32, bg: u32| -> Result<()> {
+            if x < 0 || y < 0 || x as u16 >= w || y as u16 >= h {
+                return Ok(());
+            }
             let t: Vec<_> = s
                 .iter()
-                .take(250)
+                .take(w.saturating_sub(x as u16) as usize / 6)
                 .map(|b| if (32..=126).contains(b) { *b } else { b'?' })
                 .collect();
             c.change_gc(gc, &ChangeGCAux::new().foreground(fg).background(bg))?;
-            c.image_text8(win, gc, x, y, &t)?;
+            for (i, chunk) in t.chunks(250).enumerate() {
+                c.image_text8(win, gc, x + (i * 250 * 6) as i16, y, chunk)?;
+            }
             Ok(())
         };
         let bytes = session.text();
         let (sel_a, sel_b) = session.selection();
-        let cols = ((w.saturating_sub(12) / 6).max(1) as usize).min(250);
-        let rows = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+        let cols = (w.saturating_sub(12) / 6).max(1) as usize;
+        let rows = (h.saturating_sub(BAR_H + 38) / 16).max(1) as usize;
         let mut offset = 0usize;
         let mut row = 0usize;
         for (line_number, line) in bytes.split(|b| *b == b'\n').enumerate() {
@@ -341,15 +351,18 @@ pub fn run_x11(
             let len = line.len();
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let y = BAR_H as i16 + 18 + (row as i16 * 16);
-            let visible = &line[..line.len().min(cols)];
+            let start = left_column.min(line.len());
+            let visible = &line[start..line.len().min(start + cols)];
+            let visible_offset = offset + start;
             txt(6, y, visible, ink, bg)?;
-            let a = sel_a.saturating_sub(offset).min(visible.len());
-            let b = sel_b.saturating_sub(offset).min(visible.len());
+            let a = sel_a.saturating_sub(visible_offset).min(visible.len());
+            let b = sel_b.saturating_sub(visible_offset).min(visible.len());
             if a < b {
                 txt(6 + a as i16 * 6, y, &visible[a..b], bg, hi)?;
             }
-            if sel_a == sel_b && sel_a >= offset && sel_a <= offset + visible.len() {
-                fill(6 + (sel_a - offset) as i16 * 6, y - 12, 1, 14, ink)?;
+            if sel_a == sel_b && sel_a >= visible_offset && sel_a <= visible_offset + visible.len()
+            {
+                fill(6 + (sel_a - visible_offset) as i16 * 6, y - 12, 1, 14, ink)?;
             }
             offset += len + 1;
             row += 1;
@@ -386,7 +399,7 @@ pub fn run_x11(
     };
     if smoke {
         session.search("TWO", false, false)?;
-        draw(w, h, &session, &state, "", false, "", 0)?;
+        draw(w, h, &session, &state, "", false, "", 0, 0)?;
         let pic = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, w, h, u32::MAX)?
             .reply()?
@@ -403,13 +416,47 @@ pub fn run_x11(
         return Ok(());
     }
     loop {
-        top_line = top_line.min(notepad_lines(&session.text()).len().saturating_sub(1));
-        draw(w, h, &session, &state, &query, finding, &status, top_line)?;
+        let lines = notepad_lines(&session.text());
+        top_line = top_line.min(
+            lines
+                .len()
+                .saturating_sub((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize),
+        );
+        draw(
+            w,
+            h,
+            &session,
+            &state,
+            &query,
+            finding,
+            &status,
+            top_line,
+            left_column,
+        )?;
         match c.wait_for_event()? {
             Event::Expose(_) => {}
             Event::ConfigureNotify(e) => {
-                w = e.width.max(120);
-                h = e.height.max(120);
+                w = e.width;
+                h = e.height;
+                let lines = notepad_lines(&session.text());
+                let caret = session.selection().1;
+                let row = lines.iter().rposition(|&(a, _)| a <= caret).unwrap_or(0);
+                let col = caret - lines[row].0;
+                let rows = (h.saturating_sub(BAR_H + 38) / 16).max(1) as usize;
+                let cols = (w.saturating_sub(12) / 6).max(1) as usize;
+                if row < top_line {
+                    top_line = row;
+                }
+                if row >= top_line + rows {
+                    top_line = row + 1 - rows;
+                }
+                if col < left_column {
+                    left_column = col;
+                }
+                if col >= left_column + cols {
+                    left_column = col + 1 - cols;
+                }
+                left_column = left_column.min(col.saturating_sub(cols - 1));
             }
             Event::ClientMessage(e) if e.type_ == protocols && e.data.as_data32()[0] == delete => {
                 return Ok(())
@@ -418,7 +465,7 @@ pub fn run_x11(
             Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
                 if !state.is_open() {
                     let count = notepad_lines(&session.text()).len();
-                    let rows = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+                    let rows = (h.saturating_sub(BAR_H + 38) / 16).max(1) as usize;
                     top_line = if e.detail == 4 {
                         top_line.saturating_sub(3)
                     } else {
@@ -433,7 +480,7 @@ pub fn run_x11(
                     && e.event_y < h.saturating_sub(24) as i16 =>
             {
                 let row = top_line + ((e.event_y - BAR_H as i16 - 5).max(0) / 16) as usize;
-                let col = ((e.event_x - 3).max(0) / 6) as usize;
+                let col = left_column + ((e.event_x - 3).max(0) / 6) as usize;
                 let pos = notepad_hit(&session.text(), row, col);
                 let anchor = if e.state.contains(KeyButMask::SHIFT) {
                     session.selection().0
@@ -445,7 +492,7 @@ pub fn run_x11(
             }
             Event::MotionNotify(e) if drag_anchor.is_some() => {
                 let row = top_line + ((e.event_y - BAR_H as i16 - 5).max(0) / 16) as usize;
-                let col = ((e.event_x - 3).max(0) / 6) as usize;
+                let col = left_column + ((e.event_x - 3).max(0) / 6) as usize;
                 let pos = notepad_hit(&session.text(), row, col);
                 session.set_selection(drag_anchor.unwrap(), pos);
             }
@@ -614,7 +661,7 @@ pub fn run_x11(
                             .unwrap_or(0);
                         let (start, end) = lines[row];
                         let column = b.saturating_sub(start);
-                        let page = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+                        let page = (h.saturating_sub(BAR_H + 38) / 16).max(1) as usize;
                         let dest = match key {
                             0xff50 => start,
                             0xff57 => end,
@@ -648,12 +695,20 @@ pub fn run_x11(
                     .iter()
                     .rposition(|&(start, _)| start <= caret)
                     .unwrap_or(0);
-                let rows = ((h.saturating_sub(BAR_H + 38) / 16).max(1) as usize).min(120);
+                let rows = (h.saturating_sub(BAR_H + 38) / 16).max(1) as usize;
                 if row < top_line {
                     top_line = row;
                 }
                 if row >= top_line + rows {
                     top_line = row + 1 - rows;
+                }
+                let col = caret.saturating_sub(lines[row].0);
+                let cols = (w.saturating_sub(12) / 6).max(1) as usize;
+                if col < left_column {
+                    left_column = col;
+                }
+                if col >= left_column + cols {
+                    left_column = col + 1 - cols;
                 }
             }
             _ => {}

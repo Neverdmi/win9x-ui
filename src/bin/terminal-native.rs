@@ -2,6 +2,8 @@
 mod host;
 #[path = "../terminal_pty.rs"]
 mod pty;
+#[path = "../file_edit_viewport.rs"]
+mod viewport;
 use std::{
     error::Error,
     thread,
@@ -24,8 +26,9 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 type Res<T> = Result<T, Box<dyn Error>>;
-fn demo() {
+fn demo(rows: usize, cols: usize) {
     host::reset();
+    host::resize(rows, cols);
     host::feed(b"Terminal scratch transcript\r\n\x1b[1mANSI terminal handler\x1b[0m\r\nTab:\tcolumn 8\r\n\x1b[6;3HCursor moved by native CSI parser\r\nType here: ");
 }
 fn proof() {
@@ -52,6 +55,24 @@ fn proof() {
     assert!(host::row(0).iter().all(|b| *b == b' '));
     host::feed(b"\x1b[9999999999;99H");
     assert!(host::cursor().0 < 24 && host::cursor().1 < 80);
+    host::reset();
+    host::feed(b"preserve text");
+    host::resize(36, 120);
+    assert_eq!(host::dimensions(), (36, 120));
+    assert_eq!(&host::row(0)[..13], b"preserve text");
+    host::resize(12, 8);
+    assert_eq!(host::dimensions(), (12, 8));
+    assert_eq!(&host::row(0)[..], b"preserve");
+    host::resize(24, 80);
+    assert_eq!(&host::row(0)[..13], b"preserve text");
+    for _ in 0..30 {
+        host::feed(b"\r\nline");
+    }
+    host::scroll(2000);
+    assert!(!host::at_bottom());
+    assert_eq!(&host::row(0)[..13], b"preserve text");
+    host::follow();
+    println!("TERMINAL_RESIZE_SCROLLBACK_PASS");
     println!(
         "TERMINAL_ORIGINAL_ANSI_PASS tab,cursor,relative,attributes,save/restore,CR,erase,bounds"
     );
@@ -120,13 +141,20 @@ impl Paint<'_> {
         Ok(())
     }
 }
-fn draw(p: &Paint<'_>, state: &State, live: bool) -> Res<()> {
+fn grid(width: u16, height: u16) -> (usize, usize) {
+    (
+        (height.saturating_sub(56) as usize / 16).clamp(1, 250),
+        (width.saturating_sub(16) as usize / 6).clamp(1, 700),
+    )
+}
+fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Res<()> {
+    let (rows, cols) = host::dimensions();
     p.fill(
         Rect {
             x: 0,
             y: 0,
-            w: 500,
-            h: 440,
+            w: width,
+            h: height,
         },
         p.white,
     )?;
@@ -134,21 +162,21 @@ fn draw(p: &Paint<'_>, state: &State, live: bool) -> Res<()> {
         Rect {
             x: 0,
             y: 0,
-            w: 500,
+            w: width,
             h: 26,
         },
         p.gray,
     )?;
-    for r in 0..host::ROWS {
+    for r in 0..rows {
         let row = host::row(r);
         let y = 40 + r as i16 * 16;
         // Consecutive equal attributes form render runs. Text cells and
         // attributes are not reconstructed from a screenshot.
         let mut col = 0usize;
-        while col < host::COLS {
+        while col < cols {
             let a = host::attribute(r, col);
             let mut end = col + 1;
-            while end < host::COLS && host::attribute(r, end) == a {
+            while end < cols && end - col < 250 && host::attribute(r, end) == a {
                 end += 1;
             }
             let (fg, bg) = if a & 2 != 0 {
@@ -175,28 +203,32 @@ fn draw(p: &Paint<'_>, state: &State, live: bool) -> Res<()> {
         }
     }
     let (r, c) = host::cursor();
-    p.fill(
-        Rect {
-            x: 8 + c as i16 * 6,
-            y: 42 + r as i16 * 16,
-            w: 6,
-            h: 2,
-        },
-        p.black,
-    )?;
+    if host::at_bottom() {
+        p.fill(
+            Rect {
+                x: 8 + c as i16 * 6,
+                y: 42 + r as i16 * 16,
+                w: 6,
+                h: 2,
+            },
+            p.black,
+        )?;
+    }
     p.fill(
         Rect {
             x: 0,
-            y: 420,
-            w: 500,
+            y: height.saturating_sub(20) as i16,
+            w: width,
             h: 20,
         },
         p.gray,
     )?;
     p.text(
         5,
-        434,
-        if live {
+        height.saturating_sub(6) as i16,
+        if !host::at_bottom() {
+            b"Scrollback (wheel down to return)"
+        } else if live {
             b"Bash - local terminal"
         } else {
             b"Scratch transcript; no connection or device access."
@@ -256,7 +288,7 @@ fn key_bytes(k: u32, ctrl: bool, alt: bool) -> Vec<u8> {
 }
 fn screen_text() -> Vec<u8> {
     let mut bytes = Vec::new();
-    for r in 0..host::ROWS {
+    for r in 0..host::dimensions().0 {
         bytes.extend(host::row(r));
         bytes.push(b'\n');
     }
@@ -281,6 +313,27 @@ fn wait_marker(shell: &mut pty::Shell, output: &mut pty::Output, marker: &[u8]) 
     )
     .into())
 }
+fn check_shell_size(
+    shell: &mut pty::Shell,
+    output: &mut pty::Output,
+    rows: usize,
+    cols: usize,
+) -> Res<bool> {
+    // Linux stty reads the slave's window size. WSL1 has incomplete PTY
+    // emulation and fails stty's preliminary termios check; TIOCGWINSZ on
+    // the master was still verified immediately after the resize.
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let wsl1 = release.starts_with("4.4.") && release.trim().ends_with("-Microsoft");
+    if wsl1 {
+        println!(
+            "WSL1: shell stty unsupported; master TIOCGWINSZ readback validated {rows}x{cols}"
+        );
+        return Ok(false);
+    }
+    shell.send(b"stty size\r")?;
+    wait_marker(shell, output, format!("{rows} {cols}").as_bytes())?;
+    Ok(true)
+}
 fn pty_proof() -> Res<()> {
     host::reset();
     let mut shell = pty::Shell::start()?;
@@ -291,6 +344,17 @@ fn pty_proof() -> Res<()> {
     shell.send(b"tty; printf 'WIN31_%s\\n' 'PTY_LIVE'\r")?;
     wait_marker(&mut shell, &mut output, b"WIN31_PTY_LIVE")?;
     assert!(screen_text().windows(9).any(|w| w == b"/dev/pts/"));
+    host::resize(36, 100);
+    shell.resize(36, 100, 616, 632)?;
+    let shell_sizes = check_shell_size(&mut shell, &mut output, 36, 100)?;
+    host::resize(12, 40);
+    shell.resize(12, 40, 256, 248)?;
+    let shell_sizes = check_shell_size(&mut shell, &mut output, 12, 40)? && shell_sizes;
+    if shell_sizes {
+        println!("TERMINAL_PTY_RESIZE_PASS actual stty 36x100 and 12x40");
+    } else {
+        println!("TERMINAL_PTY_RESIZE_WSL1_MASTER_READBACK_PASS");
+    }
     shell.send(b"sleep 30\r")?;
     thread::sleep(Duration::from_millis(250));
     shell.send(&key_bytes(b'c' as u32, true, false))?;
@@ -343,9 +407,15 @@ fn main() -> Res<()> {
         0,
         &CreateWindowAux::new()
             .background_pixel(s.white_pixel)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::KEY_PRESS
+                    | EventMask::STRUCTURE_NOTIFY,
+            ),
     )?
     .check()?;
+    viewport::hints(&c, w, (240, 152), None)?;
     let proto = c.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
     let delete = c.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
     c.change_property32(PropMode::REPLACE, w, proto, AtomEnum::ATOM, &[delete])?
@@ -380,19 +450,22 @@ fn main() -> Res<()> {
         black: s.black_pixel,
         white: s.white_pixel,
     };
+    let (mut width, mut height) = (500, 440);
+    let (mut rows, mut cols) = grid(width, height);
     let mut shell = if live {
         host::reset();
+        host::resize(rows, cols);
         Some(pty::Shell::start()?)
     } else {
-        demo();
+        demo(rows, cols);
         None
     };
     let mut output = pty::Output::default();
-    draw(&p, &state, live)?;
+    draw(&p, &state, live, width, height)?;
     if smoke {
         assert_eq!(host::row(5)[2], b'C');
         host::feed(b"Test");
-        draw(&p, &state, false)?;
+        draw(&p, &state, false, width, height)?;
         assert_eq!(c.get_geometry(w)?.reply()?.width, 500);
         println!("TERMINAL_ORIGINAL_X11_PASS");
         return Ok(());
@@ -413,6 +486,23 @@ fn main() -> Res<()> {
             };
             dirty = true;
             match event {
+                Event::ConfigureNotify(e) if e.window == w => {
+                    width = e.width;
+                    height = e.height;
+                    let new = grid(width, height);
+                    if new != (rows, cols) {
+                        (rows, cols) = new;
+                        host::resize(rows, cols);
+                        if let Some(pty) = &shell {
+                            pty.resize(rows, cols, width, height)?;
+                        }
+                    }
+                }
+                Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
+                    if !state.is_open() {
+                        host::scroll(if e.detail == 4 { 3 } else { -3 });
+                    }
+                }
                 Event::ButtonPress(e) if e.detail == 1 => {
                     if let Action::Command(id) = state.click(e.event_x, e.event_y) {
                         match id.as_str() {
@@ -421,10 +511,11 @@ fn main() -> Res<()> {
                                 if live {
                                     drop(shell.take());
                                     host::reset();
+                                    host::resize(rows, cols);
                                     output = pty::Output::default();
                                     shell = Some(pty::Shell::start()?);
                                 } else {
-                                    demo();
+                                    demo(rows, cols);
                                 }
                             }
                             "EMCLEAR" => host::clear(),
@@ -447,12 +538,14 @@ fn main() -> Res<()> {
                     if k == 0xff1b && state.is_open() {
                         state.close();
                     } else if let Some(pty) = &mut shell {
+                        host::follow();
                         pty.send(&key_bytes(
                             k,
                             e.state.contains(KeyButMask::CONTROL),
                             e.state.contains(KeyButMask::MOD1),
                         ))?;
                     } else {
+                        host::follow();
                         match k {
                             0xff1b => break 'event_loop,
                             0xff0d => host::feed(b"\r\n"),
@@ -474,7 +567,7 @@ fn main() -> Res<()> {
             }
         }
         if dirty {
-            draw(&p, &state, live)?;
+            draw(&p, &state, live, width, height)?;
             // Opt-in test instrumentation limited to isolated Xvfb testing.
             // A normal shell window never publishes its terminal contents.
             if let Some(atom) = test_atom {

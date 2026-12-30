@@ -8,7 +8,7 @@ use std::{
 use win31_linux::{
     model::{Action, State, BAR_H},
     resource::read_menu,
-    winmine_bitmap::{upload, Bitmap},
+    winmine_bitmap::{set_minimum_size, upload, Bitmap, ClassicCanvas},
 };
 use x11rb::{
     connection::Connection,
@@ -485,41 +485,47 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
         AtomEnum::STRING,
         title.as_bytes(),
     )?;
+    let (mut actual_w, mut actual_h) = (WIDTH, HEIGHT);
+    let canvas = ClassicCanvas::new(&c, screen.root, screen.root_depth, WIDTH, HEIGHT)?;
+    set_minimum_size(&c, win, WIDTH / 2, HEIGHT / 2)?;
     c.map_window(win)?.check()?;
     let pix = Pixmaps::new(&c, screen, &assets)?;
     let mut state = State::new(menu);
     let mut selection = None;
     let mut back = 0usize;
     let mut status = String::new();
-    let fill = |x: i16, y: i16, w: u16, h: u16, p: u32| -> Result<()> {
-        c.change_gc(gc, &ChangeGCAux::new().foreground(p))?;
-        c.poly_fill_rectangle(
-            win,
-            gc,
-            &[Rectangle {
-                x,
-                y,
-                width: w,
-                height: h,
-            }],
-        )?;
-        Ok(())
-    };
-    let text = |x: i16, y: i16, s: &str, fg: u32, bg: u32| -> Result<()> {
-        c.change_gc(gc, &ChangeGCAux::new().foreground(fg).background(bg))?;
-        c.image_text8(win, gc, x, y, &s.as_bytes()[..s.len().min(200)])?;
-        Ok(())
-    };
-    let copy = |p: u32, x: i16, y: i16| -> Result<()> {
-        c.copy_area(p, win, gc, 0, 0, x, y, CW as u16, CH as u16)?;
-        Ok(())
-    };
     let draw = |g: &Game,
                 state: &State,
                 selection: Option<(usize, usize)>,
                 back: usize,
-                status: &str|
+                status: &str,
+                actual_w: u16,
+                actual_h: u16|
      -> Result<()> {
+        let drawable = canvas.drawable();
+        let fill = |x: i16, y: i16, w: u16, h: u16, p: u32| -> Result<()> {
+            c.change_gc(gc, &ChangeGCAux::new().foreground(p))?;
+            c.poly_fill_rectangle(
+                drawable,
+                gc,
+                &[Rectangle {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                }],
+            )?;
+            Ok(())
+        };
+        let text = |x: i16, y: i16, s: &str, fg: u32, bg: u32| -> Result<()> {
+            c.change_gc(gc, &ChangeGCAux::new().foreground(fg).background(bg))?;
+            c.image_text8(drawable, gc, x, y, &s.as_bytes()[..s.len().min(200)])?;
+            Ok(())
+        };
+        let copy = |p: u32, x: i16, y: i16| -> Result<()> {
+            c.copy_area(p, drawable, gc, 0, 0, x, y, CW as u16, CH as u16)?;
+            Ok(())
+        };
         let s = g.snapshot();
         fill(0, 0, WIDTH, HEIGHT, green)?;
         for col in 0..13 {
@@ -552,7 +558,7 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
                 if selection == Some((col, i)) {
                     c.change_gc(gc, &ChangeGCAux::new().foreground(white))?;
                     c.poly_rectangle(
-                        win,
+                        drawable,
                         gc,
                         &[Rectangle {
                             x: px - 1,
@@ -597,11 +603,11 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
             )
         };
         text(8, HEIGHT as i16 - 7, &msg, black, gray)?;
-        c.flush()?;
+        canvas.present(&c, win, gc, actual_w, actual_h, green)?;
         Ok(())
     };
     if smoke {
-        draw(&game, &state, None, 0, "")?;
+        draw(&game, &state, None, 0, "", actual_w, actual_h)?;
         let a = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, WIDTH, HEIGHT, u32::MAX)?
             .reply()?
@@ -609,7 +615,7 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
         if !game.stock() {
             return Err("original stock click failed".into());
         }
-        draw(&game, &state, None, 0, "")?;
+        draw(&game, &state, None, 0, "", actual_w, actual_h)?;
         let b = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, WIDTH, HEIGHT, u32::MAX)?
             .reply()?
@@ -626,16 +632,20 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
         );
         return Ok(());
     }
-    draw(&game, &state, selection, back, &status)?;
+    draw(&game, &state, selection, back, &status, actual_w, actual_h)?;
     println!("SOLITAIRE_UI_READY");
     std::io::Write::flush(&mut std::io::stdout())?;
     loop {
-        draw(&game, &state, selection, back, &status)?;
+        draw(&game, &state, selection, back, &status, actual_w, actual_h)?;
         match c.wait_for_event()? {
             Event::ClientMessage(e) if e.type_ == protocols && e.data.as_data32()[0] == delete => {
                 return Ok(())
             }
             Event::DestroyNotify(_) => return Ok(()),
+            Event::ConfigureNotify(e) if e.window == win => {
+                actual_w = e.width;
+                actual_h = e.height;
+            }
             Event::KeyPress(e) => {
                 let k = c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
                 if k.contains(&0xff1b) {
@@ -648,8 +658,16 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
                 }
             }
             Event::ButtonPress(e) => {
+                let Some((click_x, click_y)) = canvas
+                    .viewport(actual_w, actual_h)
+                    .logical(e.event_x, e.event_y)
+                else {
+                    state.close();
+                    selection = None;
+                    continue;
+                };
                 let old = state.is_open();
-                match state.click(e.event_x, e.event_y) {
+                match state.click(click_x, click_y) {
                     Action::Command(cmd) => match cmd.as_str() {
                         "idsInitiate" => {
                             game.reset(make_seed())?;
@@ -665,7 +683,7 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
                     },
                     Action::None if !old => {
                         let s = game.snapshot();
-                        if let Some((col, card)) = hit(&s, e.event_x, e.event_y) {
+                        if let Some((col, card)) = hit(&s, click_x, click_y) {
                             if col == 0 {
                                 selection = None;
                                 game.stock();

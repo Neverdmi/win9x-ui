@@ -1,4 +1,6 @@
 //! Native X11 window showing the original applet registry resources.
+#[path = "resize_menu_min.rs"]
+mod resize_menu_min;
 use crate::{control_panel_abi::Session, control_panel_resource::Icon};
 use std::{collections::BTreeMap, error::Error, path::Path, process::Command};
 use win31_linux::{
@@ -35,7 +37,7 @@ struct Display {
     palette: BTreeMap<[u8; 3], u32>,
 }
 impl Display {
-    fn open(title: &str, w: u16, h: u16, icons: &[Icon]) -> Result<Self> {
+    fn open(title: &str, w: u16, h: u16, min: (u16, u16), icons: &[Icon]) -> Result<Self> {
         let (conn, n) = x11rb::connect(None)?;
         let s = &conn.setup().roots[n];
         let cmap = s.default_colormap;
@@ -108,6 +110,18 @@ impl Display {
         )?
         .check()?;
         conn.close_font(font)?.check()?;
+        let mut normal = [0u32; 18];
+        normal[0] = 1 << 4; // PMinSize
+        normal[5] = u32::from(min.0);
+        normal[6] = u32::from(min.1);
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &normal,
+        )?
+        .check()?;
         conn.map_window(win)?.check()?;
         conn.flush()?;
         Ok(Self {
@@ -193,7 +207,7 @@ impl Display {
         Ok(())
     }
 }
-fn cells(w: u16, h: u16, session: &Session) -> Vec<Rect> {
+fn grid(w: u16, h: u16, session: &Session) -> (u16, usize, usize) {
     let cw = session
         .entries
         .iter()
@@ -201,18 +215,41 @@ fn cells(w: u16, h: u16, session: &Session) -> Vec<Rect> {
         .max()
         .unwrap_or(90)
         .max(72);
-    let cols = (w / cw).max(1);
-    let ch = 62u16;
-    (0..session.entries.len())
-        .filter_map(|i| {
-            let x = (i as u16 % cols) * cw;
-            let y = 26 + i as u16 / cols * ch;
-            (y + ch <= h.saturating_sub(20)).then_some(Rect {
-                x: x as i16,
-                y: y as i16,
-                w: cw,
-                h: ch,
-            })
+    let cols = usize::from((w / cw).max(1));
+    let rows = usize::from(h.saturating_sub(46) / 62).max(1);
+    (cw, cols, rows)
+}
+fn max_offset(w: u16, h: u16, session: &Session) -> usize {
+    let (_, cols, rows) = grid(w, h, session);
+    session.entries.len().div_ceil(cols).saturating_sub(rows)
+}
+fn reveal(w: u16, h: u16, session: &Session, selected: usize, offset: &mut usize) {
+    let (_, cols, rows) = grid(w, h, session);
+    let row = selected / cols;
+    if row < *offset {
+        *offset = row;
+    }
+    if row >= *offset + rows {
+        *offset = row + 1 - rows;
+    }
+    *offset = (*offset).min(max_offset(w, h, session));
+}
+fn cells(w: u16, h: u16, session: &Session, offset: usize) -> Vec<(usize, Rect)> {
+    let (cw, cols, rows) = grid(w, h, session);
+    (offset * cols..session.entries.len())
+        .take(cols * rows)
+        .map(|i| {
+            let x = (i % cols) as u16 * cw;
+            let y = 26 + (i / cols - offset) as u16 * 62;
+            (
+                i,
+                Rect {
+                    x: x as i16,
+                    y: y as i16,
+                    w: cw,
+                    h: 62,
+                },
+            )
         })
         .collect()
 }
@@ -222,6 +259,7 @@ fn draw(
     icons: &[Icon],
     menu: &State,
     selected: usize,
+    offset: usize,
     status: &str,
 ) -> Result<()> {
     d.draw_rect(
@@ -234,7 +272,7 @@ fn draw(
         d.white,
         true,
     )?;
-    for (i, r) in cells(d.w, d.h, session).iter().enumerate() {
+    for (i, r) in cells(d.w, d.h, session, offset) {
         let icon = &icons[i];
         let x = r.x + (r.w - icon.width as u16) as i16 / 2;
         d.icon(icon, x, r.y + 5)?;
@@ -281,7 +319,22 @@ fn draw(
         d.dark,
         false,
     )?;
-    d.text(4, y + 14, status, d.black)?;
+    let last = max_offset(d.w, d.h, session);
+    let status_width = if last > 0 {
+        d.w.saturating_sub(112)
+    } else {
+        d.w.saturating_sub(8)
+    };
+    let shown: String = status.chars().take(usize::from(status_width / 6)).collect();
+    d.text(4, y + 14, &shown, d.black)?;
+    if last > 0 {
+        d.text(
+            d.w.saturating_sub(104) as i16,
+            y + 14,
+            &format!("Scroll {}/{}", offset + 1, last + 1),
+            d.black,
+        )?;
+    }
     d.draw_rect(
         Rect {
             x: 0,
@@ -344,11 +397,13 @@ pub fn run(
     let w = main_defs.resolve("CPL_DEFDIMW").ok_or("missing width")?;
     let h = main_defs.resolve("CPL_DEFDIMH").ok_or("missing height")?;
     let exit = main_defs.resolve("MENU_EXIT").ok_or("missing exit id")?;
-    let mut d = Display::open(title, w, h, &icons)?;
+    let min = resize_menu_min::minimum_with_menus(&menu, (300, 110));
+    let mut d = Display::open(title, w.max(min.0), h.max(min.1), min, &icons)?;
     let mut selected = 0usize;
+    let mut offset = 0usize;
     let mut last_click = None::<(usize, u32)>;
     let mut status = session.entries[0].info.clone();
-    draw(&d, &session, &icons, &menu, selected, &status)?;
+    draw(&d, &session, &icons, &menu, selected, offset, &status)?;
     if smoke {
         let geometry = d.conn.get_geometry(d.win)?.reply()?;
         println!(
@@ -365,6 +420,16 @@ pub fn run(
                 Event::ConfigureNotify(e) if e.window == d.win => {
                     d.w = e.width;
                     d.h = e.height;
+                    reveal(d.w, d.h, &session, selected, &mut offset);
+                    last_click = None;
+                }
+                Event::ButtonPress(e) if matches!(e.detail, 4 | 5) && !menu.is_open() => {
+                    offset = if e.detail == 4 {
+                        offset.saturating_sub(1)
+                    } else {
+                        (offset + 1).min(max_offset(d.w, d.h, &session))
+                    };
+                    last_click = None;
                 }
                 Event::ButtonPress(e) if e.detail == 1 => {
                     if !menu.is_open()
@@ -382,9 +447,9 @@ pub fn run(
                         }
                         status = format!("{}: help viewer not connected", symbol);
                     } else if !open && e.event_y >= 26 {
-                        if let Some(i) = cells(d.w, d.h, &session)
-                            .iter()
-                            .position(|r| r.contains(e.event_x, e.event_y))
+                        if let Some((i, _)) = cells(d.w, d.h, &session, offset)
+                            .into_iter()
+                            .find(|(_, r)| r.contains(e.event_x, e.event_y))
                         {
                             selected = i;
                             status = session.entries[i].info.clone();
@@ -412,8 +477,14 @@ pub fn run(
                         0xff0d => activate = true,
                         0xff51 => selected = selected.saturating_sub(1),
                         0xff53 => selected = (selected + 1).min(session.entries.len() - 1),
+                        0xff52 => selected = selected.saturating_sub(grid(d.w, d.h, &session).1),
+                        0xff54 => {
+                            selected = (selected + grid(d.w, d.h, &session).1)
+                                .min(session.entries.len() - 1)
+                        }
                         _ => {}
                     }
+                    reveal(d.w, d.h, &session, selected, &mut offset);
                     status = session.entries[selected].info.clone();
                 }
                 Event::ClientMessage(e)
@@ -459,7 +530,7 @@ pub fn run(
                 }
                 activate = false;
             }
-            draw(&d, &session, &icons, &menu, selected, &status)?;
+            draw(&d, &session, &icons, &menu, selected, offset, &status)?;
         }
     }
     d.conn.free_gc(d.gc)?.check()?;
@@ -766,6 +837,12 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
         true,
     )?;
     let mut bs = Vec::new();
+    let panel_width = d.w.saturating_sub(16);
+    let panel_bottom = d.h.saturating_sub(68);
+    let tab_step = (d.w.saturating_sub(31) / 5).max(60);
+    let choice_y = panel_bottom.saturating_sub(56) as i16;
+    let action_y = panel_bottom.saturating_sub(40) as i16;
+    let right = d.w.saturating_sub(222) as i16;
     for (i, t) in ["Network", "Display", "Sound", "Shortcuts", "System"]
         .iter()
         .enumerate()
@@ -773,9 +850,9 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
         setting_button(
             d,
             &mut bs,
-            8 + i as i16 * 101,
+            8 + i as i16 * tab_step as i16,
             8,
-            98,
+            tab_step - 3,
             t,
             SettingAction::Tab(i),
         )?;
@@ -784,8 +861,8 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
         Rect {
             x: 8,
             y: 38,
-            w: 520,
-            h: 246,
+            w: panel_width,
+            h: panel_bottom.saturating_sub(38),
         },
         d.white,
         true,
@@ -794,20 +871,24 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
         Rect {
             x: 8,
             y: 38,
-            w: 520,
-            h: 246,
+            w: panel_width,
+            h: panel_bottom.saturating_sub(38),
         },
         d.dark,
         false,
     )?;
     for (i, line) in s.rows.iter().take(8).enumerate() {
-        d.text(16, 56 + i as i16 * 18, line, d.black)?;
+        let shown: String = line
+            .chars()
+            .take(usize::from(d.w.saturating_sub(32) / 6))
+            .collect();
+        d.text(16, 56 + i as i16 * 18, &shown, d.black)?;
     }
     if s.tab <= 1 {
         if let Some((id, name)) = s.choices.get(s.selected) {
             d.text(
                 16,
-                228,
+                choice_y,
                 &format!(
                     "{} / {}: {}",
                     s.selected + 1,
@@ -820,14 +901,22 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
                 ),
                 d.black,
             )?;
-            setting_button(d, &mut bs, 16, 244, 80, "Previous", SettingAction::Prev)?;
-            setting_button(d, &mut bs, 100, 244, 62, "Next", SettingAction::Next)?;
+            setting_button(
+                d,
+                &mut bs,
+                16,
+                action_y,
+                80,
+                "Previous",
+                SettingAction::Prev,
+            )?;
+            setting_button(d, &mut bs, 100, action_y, 62, "Next", SettingAction::Next)?;
             if s.tab == 1 || s.radio == Some(true) {
                 setting_button(
                     d,
                     &mut bs,
                     168,
-                    244,
+                    action_y,
                     110,
                     if s.tab == 0 { "Connect" } else { "Apply mode" },
                     SettingAction::Apply,
@@ -838,8 +927,8 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
             setting_button(
                 d,
                 &mut bs,
-                314,
-                244,
+                right,
+                action_y,
                 190,
                 if on {
                     "Turn Wi-Fi off"
@@ -882,7 +971,7 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
                 &mut bs,
                 16,
                 90 + i as i16 * 24,
-                300,
+                d.w.saturating_sub(236),
                 &format!(
                     "{name}: {}",
                     if s.capture == Some(i) {
@@ -894,17 +983,55 @@ fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>
                 SettingAction::Key(i),
             )?;
         }
-        setting_button(d, &mut bs, 324, 90, 95, "Defaults", SettingAction::Defaults)?;
-        setting_button(d, &mut bs, 324, 114, 95, "Save", SettingAction::Save)?;
+        setting_button(
+            d,
+            &mut bs,
+            d.w.saturating_sub(212) as i16,
+            90,
+            95,
+            "Defaults",
+            SettingAction::Defaults,
+        )?;
+        setting_button(
+            d,
+            &mut bs,
+            d.w.saturating_sub(212) as i16,
+            114,
+            95,
+            "Save",
+            SettingAction::Save,
+        )?;
     }
-    d.text(10, 304, &s.status, d.black)?;
-    setting_button(d, &mut bs, 8, 320, 95, "Refresh", SettingAction::Refresh)?;
-    setting_button(d, &mut bs, 428, 320, 100, "Close", SettingAction::Exit)?;
+    let status: String = s
+        .status
+        .chars()
+        .take(usize::from(d.w.saturating_sub(20) / 6))
+        .collect();
+    d.text(10, d.h.saturating_sub(48) as i16, &status, d.black)?;
+    let footer_y = d.h.saturating_sub(32) as i16;
+    setting_button(
+        d,
+        &mut bs,
+        8,
+        footer_y,
+        95,
+        "Refresh",
+        SettingAction::Refresh,
+    )?;
+    setting_button(
+        d,
+        &mut bs,
+        d.w.saturating_sub(108) as i16,
+        footer_y,
+        100,
+        "Close",
+        SettingAction::Exit,
+    )?;
     d.conn.flush()?;
     Ok(bs)
 }
 pub fn modern_window(tab: usize) -> Result<()> {
-    let d = Display::open("Control Panel - Settings", 536, 352, &[])?;
+    let mut d = Display::open("Control Panel - Settings", 536, 352, (500, 352), &[])?;
     let mut s = Settings::new(tab);
     let mut bs = settings_draw(&d, &s)?;
     loop {
@@ -1009,6 +1136,10 @@ pub fn modern_window(tab: usize) -> Result<()> {
                 break
             }
             Event::DestroyNotify(e) if e.window == d.win => return Ok(()),
+            Event::ConfigureNotify(e) if e.window == d.win => {
+                d.w = e.width;
+                d.h = e.height;
+            }
             Event::Expose(_) => {}
             _ => continue,
         }

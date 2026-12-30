@@ -17,7 +17,7 @@ Use --date YYYY-MM-DD for an initial date and --smoke for a bounded X11 test.
 Original title and weekday/month string resources and menus are read from the
 external RC file at runtime. Today's default is the host UTC date.
 
-Rust routines calculate the full 1980–2099 date range, leap days,
+Rust routines calculate the full 1980â€“2099 date range, leap days,
 weekdays, visible month grid and individual day rectangles. Sticky day
 navigation across different month lengths, next/previous boundaries, click
 mapping, jump/date selection, date-key lookup and marking/unmarking
@@ -34,3 +34,5 @@ testing. The X11 smoke opens a real window and traverses the day-mode path.
 Full legacy .CAL data import/export, appointments, alarm execution, controls,
 printing, scrolling of reduced-sized month views and all original dialogs
 remain unimplemented. Current notes and markers live in memory only.
+
+The month grid, day-cell hit rectangles and note pane are recomputed on X11 resize, while title/navigation and note text remain readable at fixed font sizes. The day-note view wraps at current width. ICCCM minimum is 416×300.

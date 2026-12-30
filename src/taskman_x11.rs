@@ -126,6 +126,38 @@ fn bounds(r: &win31_linux::dialog::DluRect) -> (i16, i16, u16, u16) {
         r.h.saturating_mul(2),
     )
 }
+fn control_bounds(
+    d: &Dialog,
+    control: &win31_linux::dialog::Control,
+    size: (u16, u16),
+) -> (i16, i16, u16, u16) {
+    let (_, _, base_w, base_h) = bounds(&d.rect);
+    let dx = size.0.saturating_sub(base_w);
+    let dy = size.1.saturating_sub(base_h);
+    let (x, y, w, h) = bounds(&control.rect);
+    if control.class.eq_ignore_ascii_case("listbox") {
+        (x, y, w.saturating_add(dx), h.saturating_add(dy))
+    } else if control.class.eq_ignore_ascii_case("button") {
+        // Keep the two rows at the bottom, distribute additional space over
+        // the original three button columns; native size is pixel-identical.
+        let col = if x < 100 {
+            0
+        } else if x < 200 {
+            1
+        } else {
+            2
+        };
+        let extra = dx / 3;
+        (
+            x.saturating_add((extra * col) as i16),
+            y.saturating_add(dy as i16),
+            w.saturating_add(extra),
+            h,
+        )
+    } else {
+        (x, y.saturating_add(dy as i16), w.saturating_add(dx), h)
+    }
+}
 fn inside(x: i16, y: i16, b: (i16, i16, u16, u16)) -> bool {
     i32::from(x) >= i32::from(b.0)
         && i32::from(y) >= i32::from(b.1)
@@ -191,12 +223,12 @@ impl Painter<'_> {
         Ok(())
     }
 }
-fn draw(p: &Painter<'_>, d: &Dialog, offset: usize) -> Res<()> {
-    let (_, _, w, h) = bounds(&d.rect);
+fn draw(p: &Painter<'_>, d: &Dialog, offset: usize, size: (u16, u16)) -> Res<()> {
+    let (w, h) = size;
     p.fill((0, 0, w, h), p.gray)?;
     let (entries, selected) = abi::with(|s| (s.entries.clone(), s.selection));
     for control in &d.controls {
-        let b = bounds(&control.rect);
+        let b = control_bounds(d, control, size);
         match control.class.to_ascii_lowercase().as_str() {
             "listbox" => {
                 p.fill(b, p.white)?;
@@ -443,9 +475,12 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
         0,
         WindowClass::INPUT_OUTPUT,
         0,
-        &CreateWindowAux::new()
-            .background_pixel(gray)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+        &CreateWindowAux::new().background_pixel(gray).event_mask(
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::KEY_PRESS
+                | EventMask::STRUCTURE_NOTIFY,
+        ),
     )?
     .check()?;
     c.change_property8(
@@ -494,6 +529,16 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
     let gc = c.generate_id()?;
     c.create_gc(gc, w, &CreateGCAux::new().font(font))?
         .check()?;
+    let normal = c.intern_atom(false, b"WM_NORMAL_HINTS")?.reply()?.atom;
+    let kind = c.intern_atom(false, b"WM_SIZE_HINTS")?.reply()?.atom;
+    let mut hints = [0u32; 18];
+    hints[0] = (1 << 4) | (1 << 5);
+    hints[5] = u32::from(width);
+    hints[6] = u32::from(height);
+    hints[7] = 4000;
+    hints[8] = 4000;
+    c.change_property32(PropMode::REPLACE, w, normal, kind, &hints)?
+        .check()?;
     c.map_window(w)?.check()?;
     c.flush()?;
     let p = Painter {
@@ -505,7 +550,8 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
         gray,
         blue,
     };
-    draw(&p, &dialog, 0)?;
+    let mut size = (width, height);
+    draw(&p, &dialog, 0, size)?;
     if smoke {
         let names = abi::with(|h| h.entries.iter().map(|e| e.text.clone()).collect::<Vec<_>>());
         if !names.contains(&"Fixture A".to_owned())
@@ -544,12 +590,28 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
         .iter()
         .find(|q| q.class.eq_ignore_ascii_case("listbox"))
         .ok_or("task list control absent")?;
-    let lb = bounds(&list.rect);
-    let rows = (lb.3.saturating_sub(4) / 16).max(1) as usize;
+    let mut lb = control_bounds(&dialog, list, size);
+    let mut rows = (lb.3.saturating_sub(4) / 16).max(1) as usize;
     loop {
         let event = c.wait_for_event()?;
         match event {
-            Event::Expose(e) if e.window == w => draw(&p, &dialog, offset)?,
+            Event::Expose(e) if e.window == w => draw(&p, &dialog, offset, size)?,
+            Event::ConfigureNotify(e) if e.window == w => {
+                size = (e.width.max(width), e.height.max(height));
+                lb = control_bounds(&dialog, list, size);
+                rows = (lb.3.saturating_sub(4) / 16).max(1) as usize;
+                let (count, selection) = abi::with(|h| (h.entries.len(), h.selection));
+                offset = offset.min(count.saturating_sub(rows));
+                if let Some(i) = selection {
+                    if i < offset {
+                        offset = i;
+                    } else if i >= offset + rows {
+                        offset = i + 1 - rows;
+                    }
+                }
+                last = None;
+                draw(&p, &dialog, offset, size)?;
+            }
             Event::ButtonPress(e) if e.event == w => {
                 refresh(&c);
                 abi::with(|h| {
@@ -574,13 +636,13 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
                 } else if e.detail == 1 {
                     if let Some(button) = dialog.controls.iter().find(|q| {
                         q.class.eq_ignore_ascii_case("button")
-                            && inside(e.event_x, e.event_y, bounds(&q.rect))
+                            && inside(e.event_x, e.event_y, control_bounds(&dialog, q, size))
                     }) {
                         let id = defs.resolve(&button.id).ok_or("unknown resource command")?;
                         abi::dispatch(abi::WM_COMMAND, id, 0);
                     }
                 }
-                draw(&p, &dialog, offset)?;
+                draw(&p, &dialog, offset, size)?;
             }
             Event::KeyPress(e) if e.event == w => {
                 let keys = c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
@@ -605,7 +667,7 @@ pub fn run(dialog: Dialog, ids: Ids, defs: Defines, smoke: bool, allow_close: bo
                             }
                         }
                     });
-                    draw(&p, &dialog, offset)?;
+                    draw(&p, &dialog, offset, size)?;
                 }
             }
             // The native Task Manager remains available while interacting with

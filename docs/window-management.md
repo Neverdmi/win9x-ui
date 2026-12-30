@@ -15,18 +15,17 @@ behavior around the native ports, not a second replacement application theme.
   frame remain reachable on smaller displays.
 - Minimize hides the reparenting frame, preserving the mapped client and
   publishing ICCCM IconicState / EWMH hidden state. Alt+Tab restores the chosen
-  hidden window and focuses it. Task List also includes minimized managed clients; selecting Switch To restores them through the WM.
+  hidden window and focuses it. Minimized windows also appear on a classic bottom shelf; select the corresponding tile to restore it. Task List includes minimized managed clients as before.
 - Maximize uses the current private X11 root dimensions, with a saved normal
-  geometry for restore. The original restore bitmap is used in the maximized
+  geometry for restore. The bottom shelf reserves its own space while visible. It is drawn by the WM itself, appears only for minimized clients, and uses no additional processes. Overflow is navigable with arrows or the wheel. The original restore bitmap is used in the maximized
   state. Double-clicking the caption also toggles maximization.
 - Drag the original frame edges or corners to resize. A caption drag moves a
-  normal window. Native ConfigureNotify is sent to the client.
+  normal window. Native ConfigureNotify is sent to the client. The WM honors client size hints for fixed-size dialogs, minimum sizes and resize increments.
 - Double-click the original system-menu bitmap, or use the close shortcut,
   for cooperative WM_DELETE_WINDOW. No process is forcibly terminated.
 
 The host still requires an empty **private** X11 display. It is not a complete
-ICCCM/EWMH implementation; client size-hint negotiation, icon taskbars,
-multiple-monitor layout, and native Wayland are separate work. The original
+ICCCM/EWMH implementation; multiple-monitor layout, and native Wayland are separate work. The original
 renderer is bounded to client sizes 80Ãƒâ€”32 through 4000Ãƒâ€”4000.
 
 ## Global keybindings

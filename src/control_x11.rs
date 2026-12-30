@@ -105,6 +105,21 @@ impl Display {
         )?
         .check()?;
         conn.close_font(font)?.check()?;
+        // The classic dialog uses immutable resource coordinates.
+        let mut normal = [0u32; 18];
+        normal[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+        normal[5] = u32::from(r.w);
+        normal[6] = u32::from(r.h);
+        normal[7] = normal[5];
+        normal[8] = normal[6];
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &normal,
+        )?
+        .check()?;
         conn.map_window(win)?.check()?;
         conn.flush()?;
         Ok(Self {

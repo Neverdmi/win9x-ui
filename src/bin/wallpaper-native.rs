@@ -8,6 +8,51 @@ use x11rb::{
     COPY_DEPTH_FROM_PARENT,
 };
 type R<T> = Result<T, Box<dyn Error>>;
+const DEFAULT_SIZE: (u16, u16) = (680, 500);
+const MIN_SIZE: (u32, u32) = (400, 260);
+const MAX_SIZE: (u32, u32) = (2248, 2138);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    width: u16,
+    height: u16,
+}
+impl Layout {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width: width.clamp(1, MAX_SIZE.0 as u16),
+            height: height.clamp(1, MAX_SIZE.1 as u16),
+        }
+    }
+    fn list_height(self) -> u16 {
+        self.height.saturating_sub(50).max(1)
+    }
+    fn rows(self) -> usize {
+        usize::from(self.list_height() / 15).max(1)
+    }
+    fn preview(self) -> (u16, u16) {
+        (
+            self.width.saturating_sub(200).max(1),
+            self.height.saturating_sub(90).max(1),
+        )
+    }
+    fn buttons_y(self) -> i16 {
+        self.height.saturating_sub(76) as i16
+    }
+    fn in_list(self, x: i16, y: i16) -> bool {
+        (4..180).contains(&x) && y >= 4 && i32::from(y) < 4 + i32::from(self.list_height())
+    }
+    fn ensure_visible(self, selection: usize, offset: usize, len: usize) -> usize {
+        let rows = self.rows();
+        let offset = offset.min(len.saturating_sub(rows));
+        if selection < offset {
+            selection
+        } else if selection >= offset + rows {
+            selection + 1 - rows
+        } else {
+            offset
+        }
+    }
+}
 struct Display {
     c: RustConnection,
     w: u32,
@@ -38,8 +83,8 @@ impl Display {
             root,
             0,
             0,
-            680,
-            500,
+            DEFAULT_SIZE.0,
+            DEFAULT_SIZE.1,
             0,
             WindowClass::INPUT_OUTPUT,
             0,
@@ -63,6 +108,20 @@ impl Display {
             AtomEnum::WM_NAME,
             AtomEnum::STRING,
             b"Windows 3.1 Wallpaper Preview",
+        )?
+        .check()?;
+        let mut hints = [0u32; 18];
+        hints[0] = (1 << 4) | (1 << 5);
+        hints[5] = MIN_SIZE.0;
+        hints[6] = MIN_SIZE.1;
+        hints[7] = MAX_SIZE.0;
+        hints[8] = MAX_SIZE.1;
+        c.change_property32(
+            PropMode::REPLACE,
+            w,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
         )?
         .check()?;
         let font = c.generate_id()?;
@@ -109,10 +168,17 @@ impl Display {
         self.c.poly_text8(self.w, self.gc, x, y, &v)?.check()?;
         Ok(())
     }
-    fn draw(&self, c: &Catalog, selection: usize, tile: bool, offset: usize) -> R<()> {
-        self.fill(0, 0, 680, 500, 0xc0c0c0)?;
-        self.fill(4, 4, 176, 450, 0xffffff)?;
-        for (i, w) in c.items.iter().enumerate().skip(offset).take(30) {
+    fn draw(
+        &self,
+        c: &Catalog,
+        selection: usize,
+        tile: bool,
+        offset: usize,
+        layout: Layout,
+    ) -> R<()> {
+        self.fill(0, 0, layout.width, layout.height, 0xc0c0c0)?;
+        self.fill(4, 4, 176, layout.list_height(), 0xffffff)?;
+        for (i, w) in c.items.iter().enumerate().skip(offset).take(layout.rows()) {
             let y = 4 + (i - offset) as i16 * 15;
             if i == selection {
                 self.fill(4, y, 176, 15, 0x000080)?;
@@ -124,11 +190,13 @@ impl Display {
                 if i == selection { 0xffffff } else { 0 },
             )?;
         }
-        let preview = c.preview(selection, 480, 410, tile)?;
-        for y in (0..410usize).step_by(12) {
-            let h = (410 - y).min(12);
-            let mut bytes = Vec::new();
-            for &p in &preview.pixels[y * 480..(y + h) * 480] {
+        let (pw, ph) = layout.preview();
+        let preview = c.preview(selection, u32::from(pw), u32::from(ph), tile)?;
+        let (w, h) = (usize::from(pw), usize::from(ph));
+        for y in (0..h).step_by(12) {
+            let rows = (h - y).min(12);
+            let mut bytes = Vec::with_capacity(w * rows * 4);
+            for &p in &preview.pixels[y * w..(y + rows) * w] {
                 bytes.extend_from_slice(&p.to_le_bytes());
             }
             self.c
@@ -136,8 +204,8 @@ impl Display {
                     ImageFormat::Z_PIXMAP,
                     self.w,
                     self.gc,
-                    480,
-                    h as u16,
+                    pw,
+                    rows as u16,
                     190,
                     4 + y as i16,
                     0,
@@ -146,18 +214,24 @@ impl Display {
                 )?
                 .check()?;
         }
-        self.fill(190, 424, 90, 25, if !tile { 0x808080 } else { 0xe0e0e0 })?;
-        self.fill(285, 424, 90, 25, if tile { 0x808080 } else { 0xe0e0e0 })?;
-        self.text(204, 441, "Center", if !tile { 0xffffff } else { 0 })?;
-        self.text(313, 441, "Tile", if tile { 0xffffff } else { 0 })?;
+        let by = layout.buttons_y();
+        self.fill(190, by, 90, 25, if !tile { 0x808080 } else { 0xe0e0e0 })?;
+        self.fill(285, by, 90, 25, if tile { 0x808080 } else { 0xe0e0e0 })?;
+        self.text(204, by + 17, "Center", if !tile { 0xffffff } else { 0 })?;
+        self.text(313, by + 17, "Tile", if tile { 0xffffff } else { 0 })?;
         let w = &c.items[selection];
         self.text(
             190,
-            466,
+            layout.height.saturating_sub(34) as i16,
             &format!("{} - {}x{}", w.name, w.image.width, w.image.height),
             0,
         )?;
-        self.text(190, 485, "Read-only preview; no desktop changes.", 0)?;
+        self.text(
+            190,
+            layout.height.saturating_sub(15) as i16,
+            "Read-only preview; no desktop changes.",
+            0,
+        )?;
         self.c.flush()?;
         Ok(())
     }
@@ -177,6 +251,7 @@ fn main() -> R<()> {
     let mut i = 0;
     let mut tile = false;
     let mut offset = 0;
+    let mut layout = Layout::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1);
     if args.len() == 2 {
         for j in 0..c.items.len() {
             for tile in [true, false] {
@@ -186,12 +261,13 @@ fn main() -> R<()> {
                 }
             }
         }
-        d.draw(&c, 0, false, 0)?;
+        d.draw(&c, 0, false, 0, layout)?;
         d.draw(
             &c,
             c.items.len() - 1,
             true,
-            c.items.len().saturating_sub(30),
+            c.items.len().saturating_sub(layout.rows()),
+            layout,
         )?;
         let geo = d.c.get_geometry(d.w)?.reply()?;
         println!(
@@ -203,20 +279,34 @@ fn main() -> R<()> {
         );
         return d.close();
     }
-    d.draw(&c, i, tile, offset)?;
+    d.draw(&c, i, tile, offset, layout)?;
     loop {
         match d.c.wait_for_event()? {
-            Event::Expose(e) if e.count == 0 => d.draw(&c, i, tile, offset)?,
+            Event::Expose(e) if e.count == 0 => d.draw(&c, i, tile, offset, layout)?,
+            Event::ConfigureNotify(e) if e.window == d.w => {
+                let next = Layout::new(e.width, e.height);
+                if layout != next {
+                    layout = next;
+                    offset = layout.ensure_visible(i, offset, c.items.len());
+                    d.draw(&c, i, tile, offset, layout)?;
+                }
+            }
             Event::ButtonPress(e) => {
-                if e.event_x >= 4 && e.event_x < 180 && e.event_y >= 4 && e.event_y < 454 {
+                if layout.in_list(e.event_x, e.event_y) {
                     if e.detail == 4 {
                         offset = offset.saturating_sub(3)
                     } else if e.detail == 5 {
-                        offset = (offset + 3).min(c.items.len().saturating_sub(30));
+                        offset = (offset + 3).min(c.items.len().saturating_sub(layout.rows()));
                     } else if e.detail == 1 {
-                        i = (offset + ((e.event_y - 4) / 15) as usize).min(c.items.len() - 1);
+                        let row = ((e.event_y - 4) / 15) as usize;
+                        if row < layout.rows() && offset + row < c.items.len() {
+                            i = offset + row;
+                        }
                     }
-                } else if e.detail == 1 && e.event_y >= 424 && e.event_y < 449 {
+                } else if e.detail == 1
+                    && e.event_y >= layout.buttons_y()
+                    && e.event_y < layout.buttons_y() + 25
+                {
                     if (190..280).contains(&e.event_x) {
                         tile = false;
                     }
@@ -224,7 +314,7 @@ fn main() -> R<()> {
                         tile = true;
                     }
                 }
-                d.draw(&c, i, tile, offset)?;
+                d.draw(&c, i, tile, offset, layout)?;
                 println!("WALLPAPER_PREVIEW {} tile={tile}", c.items[i].name);
             }
             Event::KeyPress(e) => {
@@ -238,13 +328,8 @@ fn main() -> R<()> {
                 if v.contains(&0xff54) {
                     i = (i + 1).min(c.items.len() - 1);
                 }
-                if i < offset {
-                    offset = i;
-                }
-                if i >= offset + 30 {
-                    offset = i - 29;
-                }
-                d.draw(&c, i, tile, offset)?;
+                offset = layout.ensure_visible(i, offset, c.items.len());
+                d.draw(&c, i, tile, offset, layout)?;
             }
             Event::ClientMessage(e)
                 if e.type_ == d.protocols && e.data.as_data32()[0] == d.delete =>

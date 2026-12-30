@@ -86,14 +86,14 @@ See [Native X11 session runner](docs/native-x11-session.md) for details.
 ## Modern desktop controls
 
 - Click to focus and raise a window; moving the mouse never switches focus. Drag a border/corner to resize; double-click the title to maximize/restore.
-- **Alt+Tab** switches windows (also restores minimized windows).
+- **Alt+Tab** switches windows (also restores minimized windows). Minimized windows also appear as classic clickable tiles at the bottom of the desktop.
 - **Alt+F4** requests cooperative close.
 - **Super+Up / Super+Down** maximize/restore or minimize.
-- **Super+Return** opens Terminal with a real local interactive Bash.
+- **Super+Return** opens Terminal with a real local interactive Bash. Resizing changes the terminal grid and PTY geometry; scrollback retains previous lines.
 - **Super+S** opens Settings.
 - **Super+E** opens File Manager; Ctrl+L enters an arbitrary accessible Linux directory.
 - **Ctrl+Shift+Esc** opens Task Manager.
-- In Program Manager, arrows select icons and Enter launches the selected app. Notepad supports mouse caret placement, drag selection and scrolling. See [native input](docs/input-modernization.md).
+- In Program Manager, arrows select icons and Enter launches the selected app. Notepad supports mouse caret placement, drag selection and scrolling. Games scale their classic sprites/controls with the window, preserving the current game. Other applications reflow their content. Fixed resource dialogs retain their original dimensions. See [native input](docs/input-modernization.md).
 
 Open the Settings button in Control Panel to manage saved Wi-Fi connections and
 radio state, XRandR display modes, volume, keyboard shortcuts and system memory.

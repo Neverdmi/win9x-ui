@@ -1,6 +1,8 @@
 //! X11 view of the locally linked original Calendar model and external resources.
 #[path = "../calendar_host.rs"]
 mod calendar_host;
+#[path = "../classic_resize_hints.rs"]
+mod size_hints;
 use calendar_host::{self as cal, Calendar, Date, Locale, Rect, Snapshot};
 use std::{error::Error, path::Path};
 use win31_linux::{
@@ -18,8 +20,8 @@ const W: i32 = 560;
 const H: i32 = 400;
 const GX: i32 = 16;
 const GY: i32 = 84;
-const GW: i32 = 528;
-const GH: i32 = 235;
+const MIN_W: u16 = 416;
+const MIN_H: u16 = 300;
 struct App {
     conn: x11rb::rust_connection::RustConnection,
     win: u32,
@@ -31,6 +33,8 @@ struct App {
     muted: u32,
     protocol: u32,
     delete: u32,
+    width: i32,
+    height: i32,
 }
 impl App {
     fn new() -> R<Self> {
@@ -93,6 +97,7 @@ impl App {
                 .background(white),
         )?
         .check()?;
+        size_hints::set(&conn, win, (MIN_W, MIN_H), (4096, 4096))?;
         conn.map_window(win)?.check()?;
         conn.flush()?;
         Ok(Self {
@@ -106,7 +111,18 @@ impl App {
             muted,
             protocol,
             delete,
+            width: W,
+            height: H,
         })
+    }
+    fn grid_size(&self) -> (i32, i32) {
+        (
+            (self.width - 2 * GX).clamp(140, 4096),
+            (self.height - GY - 81).clamp(120, 4096),
+        )
+    }
+    fn note_top(&self) -> i32 {
+        GY + self.grid_size().1 + 7
     }
     fn rectangle(&self, r: Rect) -> Rectangle {
         Rectangle {
@@ -152,7 +168,7 @@ impl App {
         )
     }
     fn menu(&self, s: &State) -> R<()> {
-        self.fill(rect(0, 0, W, BAR_H as i32), self.grey)?;
+        self.fill(rect(0, 0, self.width, BAR_H as i32), self.grey)?;
         for row in s.bars() {
             self.text(row.area.x as i32 + 7, 18, &row.label, self.black, self.grey)?;
         }
@@ -182,8 +198,8 @@ impl App {
         Ok(())
     }
     fn draw(&self, c: &Calendar, s: &Snapshot, l: &Locale, m: &State, note_focus: bool) -> R<()> {
-        self.fill(rect(0, 0, W, H), self.white)?;
-        self.fill(rect(0, BAR_H as i32, W, 58), self.grey)?;
+        self.fill(rect(0, 0, self.width, self.height), self.white)?;
+        self.fill(rect(0, BAR_H as i32, self.width, 58), self.grey)?;
         let title = if s.day_mode {
             format!(
                 "{}, {} {}, {}",
@@ -199,8 +215,13 @@ impl App {
                 c.selected().year()
             )
         };
-        self.center(rect(36, 26, W - 36, 58), &title, self.black, self.grey)?;
-        for (a, b, label) in [(5, 33, "<"), (W - 33, W - 5, ">")] {
+        self.center(
+            rect(36, 26, self.width - 36, 58),
+            &title,
+            self.black,
+            self.grey,
+        )?;
+        for (a, b, label) in [(5, 33, "<"), (self.width - 33, self.width - 5, ">")] {
             let r = rect(a, 30, b, 54);
             self.outline(r, self.black)?;
             self.center(r, label, self.black, self.grey)?;
@@ -251,19 +272,41 @@ impl App {
                 }
             }
             self.outline(
-                rect(16, 326, W - 16, H - 7),
+                rect(16, self.note_top(), self.width - 16, self.height - 7),
                 if note_focus { self.blue } else { self.black },
             )?;
             let p = format!("{}: {}", c.selected().iso(), c.note().replace('\n', " "));
-            self.text(20, 344, &p, self.black, self.white)?;
+            let p: String = p
+                .chars()
+                .take(((self.width - 40) / 6).max(1) as usize)
+                .collect();
+            self.text(20, self.note_top() + 18, &p, self.black, self.white)?;
         } else {
             // Day mode opened by the original MouseSelectDay callback. The
             // editable native note host is deliberately not a .CAL file writer.
             self.outline(
-                rect(16, 65, W - 16, H - 8),
+                rect(16, 65, self.width - 16, self.height - 8),
                 if note_focus { self.blue } else { self.black },
             )?;
-            for (i, line) in c.note().split('\n').enumerate().take(24) {
+            let columns = ((self.width - 44) / 6).max(1) as usize;
+            let rows = ((self.height - 92) / 13 + 1).max(1) as usize;
+            let mut lines = Vec::<String>::new();
+            for line in c.note().split('\n') {
+                let chars: Vec<char> = line.chars().collect();
+                if chars.is_empty() {
+                    lines.push(String::new());
+                } else {
+                    for chunk in chars.chunks(columns) {
+                        lines.push(chunk.iter().collect());
+                    }
+                }
+            }
+            let start = if note_focus {
+                lines.len().saturating_sub(rows)
+            } else {
+                0
+            };
+            for (i, line) in lines.iter().skip(start).take(rows).enumerate() {
                 self.text(22, 83 + i as i32 * 13, line, self.black, self.white)?;
             }
         }
@@ -288,15 +331,15 @@ fn menu_rect(r: win31_linux::model::Rect) -> Rect {
         r.y as i32 + r.h as i32,
     )
 }
-fn shift_day(c: &mut Calendar, delta: i32) -> Snapshot {
+fn shift_day(c: &mut Calendar, delta: i32, size: (i32, i32)) -> Snapshot {
     let n = (c.selected().day_number() as i32 + delta).clamp(0, 0xab35);
-    c.select(Date::from_number(n as u16).unwrap(), GW, GH)
+    c.select(Date::from_number(n as u16).unwrap(), size.0, size.1)
 }
-fn nav(c: &mut Calendar, s: &Snapshot, next: bool) -> Snapshot {
+fn nav(c: &mut Calendar, s: &Snapshot, next: bool, size: (i32, i32)) -> Snapshot {
     if s.day_mode {
-        shift_day(c, if next { 1 } else { -1 })
+        shift_day(c, if next { 1 } else { -1 }, size)
     } else {
-        c.next_month(next, GW, GH)
+        c.next_month(next, size.0, size.1)
     }
 }
 fn read_locale(path: &Path) -> R<Locale> {
@@ -336,9 +379,10 @@ fn main() -> R<()> {
             _ => return Err("unknown option".into()),
         }
     }
-    let app = App::new()?;
+    let mut app = App::new()?;
+    let (mut gw, mut gh) = app.grid_size();
     let mut c = Calendar::new(date, today);
-    let mut s = c.snapshot(GW, GH);
+    let mut s = c.snapshot(gw, gh);
     let mut note_focus = false;
     app.draw(&c, &s, &locale, &menu, note_focus)?;
     if smoke {
@@ -347,11 +391,11 @@ fn main() -> R<()> {
             (d.left + d.right) / 2,
             (d.top + d.bottom) / 2,
             false,
-            GW,
-            GH,
+            gw,
+            gh,
         );
         assert_eq!(s.selected.day(), 1);
-        s = c.mark(GW, GH);
+        s = c.mark(gw, gh);
         assert!(s.days[0].flags & cal::MARK_BOX != 0);
         app.draw(&c, &s, &locale, &menu, false)?;
         let g = app.conn.get_geometry(app.win)?.reply()?;
@@ -369,6 +413,14 @@ fn main() -> R<()> {
     loop {
         match app.conn.wait_for_event()? {
             Event::Expose(e) if e.count == 0 => app.draw(&c, &s, &locale, &menu, note_focus)?,
+            Event::ConfigureNotify(e) if e.window == app.win => {
+                app.width = i32::from(e.width).clamp(1, 4096);
+                app.height = i32::from(e.height).clamp(1, 4096);
+                (gw, gh) = app.grid_size();
+                s = c.snapshot(gw, gh);
+                last_click = None;
+                app.draw(&c, &s, &locale, &menu, note_focus)?;
+            }
             Event::ButtonPress(e) if e.detail == 1 => {
                 let (x, y) = (e.event_x as i32, e.event_y as i32);
                 if menu.is_open() || y < BAR_H as i32 {
@@ -377,36 +429,36 @@ fn main() -> R<()> {
                             if Some(id) == ids.resolve("IDCM_EXIT") {
                                 break;
                             } else if Some(id) == ids.resolve("IDCM_PREVIOUS") {
-                                s = nav(&mut c, &s, false);
+                                s = nav(&mut c, &s, false, (gw, gh));
                             } else if Some(id) == ids.resolve("IDCM_NEXT") {
-                                s = nav(&mut c, &s, true);
+                                s = nav(&mut c, &s, true, (gw, gh));
                             } else if Some(id) == ids.resolve("IDCM_TODAY") {
-                                s = c.select(today, GW, GH);
+                                s = c.select(today, gw, gh);
                             } else if Some(id) == ids.resolve("IDCM_DAY") {
                                 c.set_day_mode(true);
-                                s = c.snapshot(GW, GH);
+                                s = c.snapshot(gw, gh);
                                 note_focus = true;
                             } else if Some(id) == ids.resolve("IDCM_MONTH") {
                                 c.set_day_mode(false);
-                                s = c.snapshot(GW, GH);
+                                s = c.snapshot(gw, gh);
                                 note_focus = false;
                             } else if Some(id) == ids.resolve("IDCM_MARK") {
-                                s = c.mark(GW, GH);
+                                s = c.mark(gw, gh);
                             } else {
                                 println!("Unsupported original Calendar command {sym}={id}");
                             }
                         }
                     }
                 } else if y < 58 && x < 36 {
-                    s = nav(&mut c, &s, false);
-                } else if y < 58 && x > W - 36 {
-                    s = nav(&mut c, &s, true);
+                    s = nav(&mut c, &s, false, (gw, gh));
+                } else if y < 58 && x > app.width - 36 {
+                    s = nav(&mut c, &s, true, (gw, gh));
                 } else if !s.day_mode
-                    && (GY..=GY + GH).contains(&y)
-                    && (GX - 1..=GX + GW).contains(&x)
+                    && (GY..=GY + gh).contains(&y)
+                    && (GX - 1..=GX + gw).contains(&x)
                 {
                     let before = c.selected();
-                    s = c.click(x - GX, y - GY, false, GW, GH);
+                    s = c.click(x - GX, y - GY, false, gw, gh);
                     if s.selected != before
                         || s.days.iter().any(|d| {
                             d.day == s.selected.day()
@@ -419,7 +471,7 @@ fn main() -> R<()> {
                         let dbl = last_click
                             .is_some_and(|(d, t)| d == s.selected && e.time.wrapping_sub(t) <= 400);
                         if dbl {
-                            s = c.click(x - GX, y - GY, true, GW, GH);
+                            s = c.click(x - GX, y - GY, true, gw, gh);
                             last_click = None;
                             note_focus = true;
                         } else {
@@ -432,7 +484,7 @@ fn main() -> R<()> {
                             s.day_mode
                         );
                     }
-                } else if s.day_mode || y >= 326 {
+                } else if s.day_mode || y >= app.note_top() {
                     note_focus = true;
                     last_click = None;
                 }
@@ -459,28 +511,28 @@ fn main() -> R<()> {
                     }
                     0xffc5 => {
                         c.set_day_mode(true);
-                        s = c.snapshot(GW, GH);
+                        s = c.snapshot(gw, gh);
                         note_focus = true;
                     }
                     0xffc6 => {
                         c.set_day_mode(false);
-                        s = c.snapshot(GW, GH);
+                        s = c.snapshot(gw, gh);
                         note_focus = false;
                     }
                     0xffc3 => {
-                        s = c.mark(GW, GH);
+                        s = c.mark(gw, gh);
                         println!(
                             "ORIGINAL_CALENDAR_MARK {} flags={}",
                             c.selected().iso(),
                             s.days[c.selected().day() as usize - 1].flags
                         );
                     }
-                    0xff55 => s = nav(&mut c, &s, false),
-                    0xff56 => s = nav(&mut c, &s, true),
-                    0xff51 if !note_focus => s = shift_day(&mut c, -1),
-                    0xff53 if !note_focus => s = shift_day(&mut c, 1),
-                    0xff52 if !note_focus => s = shift_day(&mut c, -7),
-                    0xff54 if !note_focus => s = shift_day(&mut c, 7),
+                    0xff55 => s = nav(&mut c, &s, false, (gw, gh)),
+                    0xff56 => s = nav(&mut c, &s, true, (gw, gh)),
+                    0xff51 if !note_focus => s = shift_day(&mut c, -1, (gw, gh)),
+                    0xff53 if !note_focus => s = shift_day(&mut c, 1, (gw, gh)),
+                    0xff52 if !note_focus => s = shift_day(&mut c, -7, (gw, gh)),
+                    0xff54 if !note_focus => s = shift_day(&mut c, 7, (gw, gh)),
                     0xff08 if note_focus => c.edit_note('\u{8}'),
                     0xff0d if note_focus => c.edit_note('\n'),
                     k if note_focus && (0x20..=0x7e).contains(&k) => {

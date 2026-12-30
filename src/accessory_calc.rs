@@ -617,7 +617,10 @@ pub fn run_x11(
     dialog: win31_linux::dialog::Dialog,
     smoke: bool,
 ) -> Result<()> {
-    use win31_linux::model::{Action, State, BAR_H};
+    use win31_linux::{
+        model::{Action, State, BAR_H},
+        winmine_bitmap::{set_minimum_size, ClassicCanvas},
+    };
     use x11rb::{
         connection::Connection,
         protocol::{xproto::*, Event},
@@ -632,6 +635,8 @@ pub fn run_x11(
     let gc = c.generate_id()?;
     let font = c.generate_id()?;
     let (mut w, mut body_h) = session.dimensions();
+    let (mut actual_w, mut actual_h) = (w, body_h + BAR_H);
+    let mut canvas = ClassicCanvas::new(&c, screen.root, screen.root_depth, w, body_h + BAR_H)?;
     let mut keys = session.keys();
     let bg = screen.white_pixel;
     let ink = screen.black_pixel;
@@ -692,53 +697,63 @@ pub fn run_x11(
         AtomEnum::STRING,
         session.title().as_bytes(),
     )?;
+    set_minimum_size(&c, win, w * 3 / 4, (body_h + BAR_H) * 3 / 4)?;
     c.map_window(win)?.check()?;
     let mut state = State::new(menu);
-    let fill = |x: i16, y: i16, w: u16, h: u16, col: u32| -> Result<()> {
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        c.change_gc(gc, &ChangeGCAux::new().foreground(col))?;
-        c.poly_fill_rectangle(
-            win,
-            gc,
-            &[Rectangle {
-                x,
-                y,
-                width: w,
-                height: h,
-            }],
-        )?;
-        Ok(())
-    };
-    let outline = |x: i16, y: i16, w: u16, h: u16, col: u32| -> Result<()> {
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        c.change_gc(gc, &ChangeGCAux::new().foreground(col))?;
-        c.poly_rectangle(
-            win,
-            gc,
-            &[Rectangle {
-                x,
-                y,
-                width: w - 1,
-                height: h - 1,
-            }],
-        )?;
-        Ok(())
-    };
-    let text = |x: i16, y: i16, s: &str, fg: u32, bg: u32| -> Result<()> {
-        let t: Vec<_> = s
-            .bytes()
-            .take(200)
-            .map(|b| if (32..=126).contains(&b) { b } else { b'?' })
-            .collect();
-        c.change_gc(gc, &ChangeGCAux::new().foreground(fg).background(bg))?;
-        c.image_text8(win, gc, x, y, &t)?;
-        Ok(())
-    };
-    let draw = |s: &Session, keys: &[Key], state: &State, w: u16, h: u16| -> Result<()> {
+    let draw = |s: &Session,
+                keys: &[Key],
+                state: &State,
+                w: u16,
+                h: u16,
+                canvas: &ClassicCanvas,
+                actual_w: u16,
+                actual_h: u16|
+     -> Result<()> {
+        let drawable = canvas.drawable();
+        let fill = |x: i16, y: i16, w: u16, h: u16, col: u32| -> Result<()> {
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            c.change_gc(gc, &ChangeGCAux::new().foreground(col))?;
+            c.poly_fill_rectangle(
+                drawable,
+                gc,
+                &[Rectangle {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                }],
+            )?;
+            Ok(())
+        };
+        let outline = |x: i16, y: i16, w: u16, h: u16, col: u32| -> Result<()> {
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            c.change_gc(gc, &ChangeGCAux::new().foreground(col))?;
+            c.poly_rectangle(
+                drawable,
+                gc,
+                &[Rectangle {
+                    x,
+                    y,
+                    width: w - 1,
+                    height: h - 1,
+                }],
+            )?;
+            Ok(())
+        };
+        let text = |x: i16, y: i16, s: &str, fg: u32, bg: u32| -> Result<()> {
+            let t: Vec<_> = s
+                .bytes()
+                .take(200)
+                .map(|b| if (32..=126).contains(&b) { b } else { b'?' })
+                .collect();
+            c.change_gc(gc, &ChangeGCAux::new().foreground(fg).background(bg))?;
+            c.image_text8(drawable, gc, x, y, &t)?;
+            Ok(())
+        };
         fill(0, 0, w, h + BAR_H, gray)?;
         let a = if s.is_scientific() { 94 * 2 } else { 22 * 2 };
         let b = if s.is_scientific() { 235 * 2 } else { 122 * 2 };
@@ -834,12 +849,14 @@ pub fn run_x11(
                 }
             }
         }
-        c.flush()?;
+        canvas.present(&c, win, gc, actual_w, actual_h, gray)?;
         Ok(())
     };
     if smoke {
         run_keys(&mut session, &[81, 55, 91, 56, 111])?;
-        draw(&session, &keys, &state, w, body_h)?;
+        draw(
+            &session, &keys, &state, w, body_h, &canvas, actual_w, actual_h,
+        )?;
         let a = c
             .get_image(
                 ImageFormat::Z_PIXMAP,
@@ -853,7 +870,9 @@ pub fn run_x11(
             .reply()?
             .data;
         session.press(81)?;
-        draw(&session, &keys, &state, w, body_h)?;
+        draw(
+            &session, &keys, &state, w, body_h, &canvas, actual_w, actual_h,
+        )?;
         let b = c
             .get_image(
                 ImageFormat::Z_PIXMAP,
@@ -874,7 +893,9 @@ pub fn run_x11(
         return Ok(());
     }
     loop {
-        draw(&session, &keys, &state, w, body_h)?;
+        draw(
+            &session, &keys, &state, w, body_h, &canvas, actual_w, actual_h,
+        )?;
         let mut cmd = None;
         match c.wait_for_event()? {
             Event::Expose(_) => {}
@@ -882,9 +903,20 @@ pub fn run_x11(
                 return Ok(())
             }
             Event::DestroyNotify(_) => return Ok(()),
+            Event::ConfigureNotify(e) if e.window == win => {
+                actual_w = e.width;
+                actual_h = e.height;
+            }
             Event::ButtonPress(e) => {
+                let Some((click_x, click_y)) = canvas
+                    .viewport(actual_w, actual_h)
+                    .logical(e.event_x, e.event_y)
+                else {
+                    state.close();
+                    continue;
+                };
                 let was_open = state.is_open();
-                match state.click(e.event_x, e.event_y) {
+                match state.click(click_x, click_y) {
                     Action::Command(v) => {
                         cmd = match v.as_str() {
                             "IDM_SC" => Some(305),
@@ -892,9 +924,9 @@ pub fn run_x11(
                             _ => None,
                         }
                     }
-                    Action::None if !was_open && e.event_x >= 0 && e.event_y >= BAR_H as i16 => {
-                        let x = e.event_x as u16;
-                        let y = e.event_y as u16 - BAR_H;
+                    Action::None if !was_open && click_x >= 0 && click_y >= BAR_H as i16 => {
+                        let x = click_x as u16;
+                        let y = click_y as u16 - BAR_H;
                         cmd = session.hit(x, y);
                         if cmd.is_none() && session.is_scientific() {
                             cmd = dialog.controls.iter().find_map(|ctl| {
@@ -944,14 +976,25 @@ pub fn run_x11(
                 Err(_) => {}
             }
             if before != session.is_scientific() {
+                let previous = (w, body_h + BAR_H);
                 (w, body_h) = session.dimensions();
                 keys = session.keys();
-                c.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .width(u32::from(w))
-                        .height(u32::from(body_h + BAR_H)),
-                )?;
+                canvas.set_size(&c, screen.root, w, body_h + BAR_H)?;
+                let minimum = (w * 3 / 4, (body_h + BAR_H) * 3 / 4);
+                set_minimum_size(&c, win, minimum.0, minimum.1)?;
+                let desired = if (actual_w, actual_h) == previous {
+                    (w, body_h + BAR_H)
+                } else {
+                    (actual_w.max(minimum.0), actual_h.max(minimum.1))
+                };
+                if desired != (actual_w, actual_h) {
+                    c.configure_window(
+                        win,
+                        &ConfigureWindowAux::new()
+                            .width(u32::from(desired.0))
+                            .height(u32::from(desired.1)),
+                    )?;
+                }
             }
         }
     }

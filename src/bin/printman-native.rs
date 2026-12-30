@@ -1,5 +1,7 @@
 #[path = "../printman_abi.rs"]
 mod host;
+#[path = "../resize_menu_min.rs"]
+mod resize_menu_min;
 use std::{error::Error, fs};
 use win31_linux::{
     abi::Defines,
@@ -91,6 +93,8 @@ fn proof() -> ResultT<()> {
 struct Paint<'a> {
     c: &'a RustConnection,
     w: u32,
+    width: u16,
+    height: u16,
     gc: u32,
     gray: u32,
     white: u32,
@@ -141,7 +145,7 @@ impl Paint<'_> {
         let bytes: Vec<_> = s
             .chars()
             .map(|q| if q.is_ascii() { q as u8 } else { b'?' })
-            .take(120)
+            .take(usize::from(self.width.saturating_sub(x.max(0) as u16) / 6).min(120))
             .collect();
         self.c.image_text8(self.w, self.gc, x, y, &bytes)?.check()?;
         Ok(())
@@ -158,8 +162,8 @@ fn draw(
         Rect {
             x: 0,
             y: 0,
-            w: 540,
-            h: 310,
+            w: p.width,
+            h: p.height,
         },
         p.gray,
     )?;
@@ -172,8 +176,8 @@ fn draw(
         Rect {
             x: 8,
             y: 70,
-            w: 524,
-            h: 180,
+            w: p.width.saturating_sub(16),
+            h: p.height.saturating_sub(130),
         },
         p.white,
     )?;
@@ -199,7 +203,7 @@ fn draw(
         Rect {
             x: 10,
             y: 72,
-            w: 520,
+            w: p.width.saturating_sub(20),
             h: 20,
         },
         bg,
@@ -216,7 +220,7 @@ fn draw(
             Rect {
                 x: 10,
                 y,
-                w: 520,
+                w: p.width.saturating_sub(20),
                 h: 20,
             },
             bg,
@@ -230,14 +234,14 @@ fn draw(
     }
     p.text(
         12,
-        270,
+        p.height.saturating_sub(40) as i16,
         "Scratch queue only; no real printer or spooler access.",
         p.black,
         p.gray,
     )?;
     p.text(
         12,
-        289,
+        p.height.saturating_sub(21) as i16,
         if confirm {
             "Press Delete again to confirm scratch job removal."
         } else {
@@ -279,6 +283,9 @@ fn main() -> ResultT<()> {
     let mut menu = read_menu(&args[2], "1L")?;
     mark(&mut menu.entries, &defs);
     let mut state = State::new(menu);
+    let min = resize_menu_min::minimum_with_menus(&state, (360, 210));
+    let width = 540u16.max(min.0);
+    let height = 310u16.max(min.1);
     let keys = ["IDS_PAUSEBTN", "IDS_RESUMEBTN", "IDS_ABORTBTN"];
     let mut buttons = Vec::new();
     for (i, key) in keys.iter().enumerate() {
@@ -318,14 +325,17 @@ fn main() -> ResultT<()> {
         s.root,
         0,
         0,
-        540,
-        310,
+        width,
+        height,
         0,
         WindowClass::INPUT_OUTPUT,
         0,
-        &CreateWindowAux::new()
-            .background_pixel(gray)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+        &CreateWindowAux::new().background_pixel(gray).event_mask(
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::KEY_PRESS
+                | EventMask::STRUCTURE_NOTIFY,
+        ),
     )?
     .check()?;
     let wm_protocols = c.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
@@ -350,10 +360,24 @@ fn main() -> ResultT<()> {
     c.open_font(font, b"fixed")?.check()?;
     c.create_gc(gc, w, &CreateGCAux::new().font(font))?
         .check()?;
+    let mut normal = [0u32; 18];
+    normal[0] = 1 << 4;
+    normal[5] = u32::from(min.0);
+    normal[6] = u32::from(min.1);
+    c.change_property32(
+        PropMode::REPLACE,
+        w,
+        AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS,
+        &normal,
+    )?
+    .check()?;
     c.map_window(w)?.check()?;
-    let paint = Paint {
+    let mut paint = Paint {
         c: &c,
         w,
+        width,
+        height,
         gc,
         gray,
         white: s.white_pixel,
@@ -370,7 +394,7 @@ fn main() -> ResultT<()> {
         host::command(4, true);
         draw(&paint, &state, &buttons, &status, false)?;
         assert_eq!(host::snapshot().jobs.len(), 1);
-        assert_eq!(c.get_geometry(w)?.reply()?.width, 540);
+        assert_eq!(c.get_geometry(w)?.reply()?.width, width);
         println!(
             "PRINTMAN_ORIGINAL_X11_PASS queue state {:?}",
             host::snapshot()
@@ -381,6 +405,10 @@ fn main() -> ResultT<()> {
     while !host::snapshot().closed {
         match c.wait_for_event()? {
             Event::Expose(_) => {}
+            Event::ConfigureNotify(e) if e.window == w => {
+                paint.width = e.width;
+                paint.height = e.height;
+            }
             Event::ButtonPress(e) if e.detail == 1 => {
                 let open = state.is_open();
                 match state.click(e.event_x, e.event_y) {
@@ -401,7 +429,11 @@ fn main() -> ResultT<()> {
                                 host::command(*id, true);
                                 confirm = false;
                             }
-                        } else if e.event_y >= 72 && e.event_y < 250 {
+                        } else if e.event_x >= 10
+                            && e.event_x < paint.width.saturating_sub(10) as i16
+                            && e.event_y >= 72
+                            && e.event_y < paint.height.saturating_sub(60) as i16
+                        {
                             let row = if e.event_y < 93 {
                                 0
                             } else {
@@ -431,6 +463,7 @@ fn main() -> ResultT<()> {
             {
                 host::command(25, true);
             }
+            Event::DestroyNotify(e) if e.window == w => return Ok(()),
             _ => {}
         }
         draw(&paint, &state, &buttons, &status, confirm)?;

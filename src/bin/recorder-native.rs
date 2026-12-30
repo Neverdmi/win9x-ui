@@ -180,14 +180,51 @@ const PBSTOP: Rect = Rect {
     w: 130,
     h: 28,
 };
-fn draw(p: &Paint<'_>, menu: &State, selected: usize) -> Res<()> {
+const DEFAULT_SIZE: (u16, u16) = (520, 360);
+const MIN_SIZE: (u32, u32) = (440, 240);
+const MAX_SIZE: (u32, u32) = (1600, 1200);
+#[derive(Clone, Copy)]
+struct Layout {
+    width: u16,
+    height: u16,
+}
+impl Layout {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width: width.clamp(1, MAX_SIZE.0 as u16),
+            height: height.clamp(1, MAX_SIZE.1 as u16),
+        }
+    }
+    fn list(self) -> Rect {
+        Rect {
+            x: 10,
+            y: 80,
+            w: self.width.saturating_sub(20).max(1),
+            h: self.height.saturating_sub(180).max(1),
+        }
+    }
+    fn rows(self) -> usize {
+        usize::from(self.list().h.saturating_sub(4) / 21).max(1)
+    }
+    fn replay_y(self) -> i16 {
+        self.height.saturating_sub(95) as i16
+    }
+    fn row_at(self, x: i16, y: i16, offset: usize) -> Option<usize> {
+        let list = self.list();
+        if !list.contains(x, y) || y < list.y + 2 || y >= list.y + 2 + 21 * self.rows() as i16 {
+            return None;
+        }
+        Some(offset + ((y - list.y - 2) / 21) as usize)
+    }
+}
+fn draw(p: &Paint<'_>, menu: &State, selected: usize, layout: Layout, offset: usize) -> Res<()> {
     let s = host::snapshot();
     p.fill(
         Rect {
             x: 0,
             y: 0,
-            w: 520,
-            h: 360,
+            w: layout.width,
+            h: layout.height,
         },
         p.gray,
     )?;
@@ -209,23 +246,11 @@ fn draw(p: &Paint<'_>, menu: &State, selected: usize) -> Res<()> {
         p.frame(PBSTOP)?;
         p.text(300, 58, "Stop preview", p.black, p.gray)?;
     }
-    p.fill(
-        Rect {
-            x: 10,
-            y: 80,
-            w: 500,
-            h: 180,
-        },
-        p.white,
-    )?;
-    p.frame(Rect {
-        x: 10,
-        y: 80,
-        w: 500,
-        h: 180,
-    })?;
-    for (i, m) in s.macros.iter().enumerate().take(8) {
-        let y = 82 + i as i16 * 21;
+    let list = layout.list();
+    p.fill(list, p.white)?;
+    p.frame(list)?;
+    for (i, m) in s.macros.iter().enumerate().skip(offset).take(layout.rows()) {
+        let y = list.y + 2 + (i - offset) as i16 * 21;
         let (fg, bg) = if i == selected {
             (p.white, p.black)
         } else {
@@ -235,7 +260,7 @@ fn draw(p: &Paint<'_>, menu: &State, selected: usize) -> Res<()> {
             Rect {
                 x: 12,
                 y,
-                w: 496,
+                w: list.w.saturating_sub(4).max(1),
                 h: 20,
             },
             bg,
@@ -248,7 +273,13 @@ fn draw(p: &Paint<'_>, menu: &State, selected: usize) -> Res<()> {
             bg,
         )?;
     }
-    p.text(10, 280, "Local replay result:", p.black, p.gray)?;
+    p.text(
+        10,
+        layout.replay_y() + 15,
+        "Local replay result:",
+        p.black,
+        p.gray,
+    )?;
     for (i, event) in s.playback.iter().enumerate() {
         let idx = match event {
             host::ScratchEvent::Red => 0,
@@ -258,7 +289,7 @@ fn draw(p: &Paint<'_>, menu: &State, selected: usize) -> Res<()> {
         p.fill(
             Rect {
                 x: 140 + 55 * i as i16,
-                y: 265,
+                y: layout.replay_y(),
                 w: 45,
                 h: 28,
             },
@@ -267,7 +298,7 @@ fn draw(p: &Paint<'_>, menu: &State, selected: usize) -> Res<()> {
     }
     p.text(
         10,
-        335,
+        layout.height.saturating_sub(25) as i16,
         "No input capture, hotkeys, global hooks, or OS event replay.",
         p.black,
         p.gray,
@@ -320,14 +351,14 @@ fn main() -> Res<()> {
         s.root,
         0,
         0,
-        520,
-        360,
+        DEFAULT_SIZE.0,
+        DEFAULT_SIZE.1,
         0,
         WindowClass::INPUT_OUTPUT,
         0,
-        &CreateWindowAux::new()
-            .background_pixel(gray)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+        &CreateWindowAux::new().background_pixel(gray).event_mask(
+            EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY,
+        ),
     )?
     .check()?;
     let proto = c.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
@@ -340,6 +371,20 @@ fn main() -> Res<()> {
         AtomEnum::WM_NAME,
         AtomEnum::STRING,
         title.as_bytes(),
+    )?
+    .check()?;
+    let mut hints = [0u32; 18];
+    hints[0] = (1 << 4) | (1 << 5);
+    hints[5] = MIN_SIZE.0;
+    hints[6] = MIN_SIZE.1;
+    hints[7] = MAX_SIZE.0;
+    hints[8] = MAX_SIZE.1;
+    c.change_property32(
+        PropMode::REPLACE,
+        w,
+        AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS,
+        &hints,
     )?
     .check()?;
     let font = c.generate_id()?;
@@ -357,14 +402,16 @@ fn main() -> Res<()> {
         colors,
     };
     let mut selected = 0usize;
-    draw(&p, &state, selected)?;
+    let mut offset = 0usize;
+    let mut layout = Layout::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1);
+    draw(&p, &state, selected, layout, offset)?;
     if args.len() == 2 {
         assert!(host::begin());
-        draw(&p, &state, 0)?;
+        draw(&p, &state, 0, layout, offset)?;
         host::end(true);
-        draw(&p, &state, 0)?;
+        draw(&p, &state, 0, layout, offset)?;
         assert!(host::play(0));
-        draw(&p, &state, 0)?;
+        draw(&p, &state, 0, layout, offset)?;
         assert_eq!(host::snapshot().playback.len(), 3);
         println!("RECORDER_RUST_X11_PASS fixture-only replay");
         host::new_file();
@@ -372,6 +419,26 @@ fn main() -> Res<()> {
     }
     loop {
         match c.wait_for_event()? {
+            Event::ConfigureNotify(e) if e.window == w => {
+                layout = Layout::new(e.width, e.height);
+                offset = offset.min(host::snapshot().macros.len().saturating_sub(layout.rows()));
+                if selected < offset {
+                    offset = selected;
+                } else if selected >= offset + layout.rows() {
+                    offset = selected + 1 - layout.rows();
+                }
+            }
+            Event::ButtonPress(e)
+                if (e.detail == 4 || e.detail == 5)
+                    && !state.is_open()
+                    && layout.list().contains(e.event_x, e.event_y) =>
+            {
+                offset = if e.detail == 4 {
+                    offset.saturating_sub(3)
+                } else {
+                    (offset + 3).min(host::snapshot().macros.len().saturating_sub(layout.rows()))
+                };
+            }
             Event::ButtonPress(e) if e.detail == 1 => {
                 let open = state.is_open();
                 match state.click(e.event_x, e.event_y) {
@@ -380,6 +447,7 @@ fn main() -> Res<()> {
                         "ID_NEW" => {
                             host::new_file();
                             selected = 0;
+                            offset = 0;
                         }
                         "ID_RECORD" => {
                             if !host::snapshot().recording {
@@ -400,8 +468,7 @@ fn main() -> Res<()> {
                             host::end(false);
                         } else if PBSTOP.contains(e.event_x, e.event_y) {
                             host::stop();
-                        } else if e.event_y >= 82 && e.event_y < 250 {
-                            let idx = ((e.event_y - 82) / 21) as usize;
+                        } else if let Some(idx) = layout.row_at(e.event_x, e.event_y, offset) {
                             if idx < host::snapshot().macros.len() {
                                 selected = idx;
                             }
@@ -413,7 +480,7 @@ fn main() -> Res<()> {
             Event::ClientMessage(e) if e.type_ == proto && e.data.as_data32()[0] == delete => break,
             _ => {}
         }
-        draw(&p, &state, selected)?;
+        draw(&p, &state, selected, layout, offset)?;
     }
     host::new_file();
     Ok(())

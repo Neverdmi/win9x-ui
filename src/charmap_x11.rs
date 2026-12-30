@@ -1,3 +1,5 @@
+#[path = "classic_resize_hints.rs"]
+mod size_hints;
 use crate::{charmap_abi as cm, charmap_resource::Dialog};
 use std::{collections::BTreeMap, error::Error};
 use win31_linux::model::{label, Rect};
@@ -80,6 +82,7 @@ impl Display {
         )?
         .check()?;
         c.close_font(f)?.check()?;
+        size_hints::set(&c, w, (d.width.min(620), d.height.min(220)), (4096, 4096))?;
         c.map_window(w)?.check()?;
         c.flush()?;
         Ok(Self {
@@ -144,6 +147,23 @@ impl Display {
         )
     }
 }
+/// Keep text and button heights at their resource sizes. Horizontal anchors
+/// follow the window edges, and the grid consumes the remaining height.
+fn layout(base: &Dialog, width: u16, height: u16) -> Dialog {
+    let width = width.clamp(base.width.min(620), 4096);
+    let height = height.clamp(base.height.min(220), 4096);
+    let mut out = base.clone();
+    out.width = width;
+    out.height = height;
+    let scale = |v: i32| v * i32::from(width) / i32::from(base.width);
+    for c in &mut out.controls {
+        let left = scale(i32::from(c.rect.x));
+        let right = scale(i32::from(c.rect.x) + i32::from(c.rect.w));
+        c.rect.x = left as i16;
+        c.rect.w = (right - left).max(1) as u16;
+    }
+    out
+}
 struct Grid {
     ox: i16,
     oy: i16,
@@ -194,7 +214,7 @@ impl Grid {
         let px = i32::from(x - self.ox);
         let py = i32::from(y - self.oy);
         if px >= 0 && py >= 0 && px < self.cols * self.cw && py < self.rows * self.ch {
-            Some(cm::hit(px + 1, py + 1, self.cw, self.ch))
+            Some(cm::hit(px, py, self.cw, self.ch))
         } else {
             None
         }
@@ -301,9 +321,10 @@ fn draw(
     x.c.flush()?;
     Ok(())
 }
-pub fn run(d: Dialog, ids: cm::Ids, strings: BTreeMap<u16, String>, smoke: bool) -> Result<()> {
-    let x = Display::open(&d)?;
-    let grid = Grid::from(&d, ids)?;
+pub fn run(base: Dialog, ids: cm::Ids, strings: BTreeMap<u16, String>, smoke: bool) -> Result<()> {
+    let x = Display::open(&base)?;
+    let mut d = base.clone();
+    let mut grid = Grid::from(&d, ids)?;
     let mut ch = grid.first as u8;
     let mut font = "fixed";
     let fonts = ["fixed", "6x13", "9x15"]
@@ -339,6 +360,10 @@ pub fn run(d: Dialog, ids: cm::Ids, strings: BTreeMap<u16, String>, smoke: bool)
         loop {
             match x.c.wait_for_event()? {
                 Event::Expose(e) if e.count == 0 => {}
+                Event::ConfigureNotify(e) if e.window == x.w => {
+                    d = layout(&base, e.width, e.height);
+                    grid = Grid::from(&d, ids)?;
+                }
                 Event::ButtonPress(e) if e.detail == 1 => {
                     if let Some(new) = grid.hit(e.event_x, e.event_y) {
                         ch = new;

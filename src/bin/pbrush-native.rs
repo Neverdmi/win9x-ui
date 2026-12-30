@@ -17,8 +17,65 @@ const CX: i16 = 68;
 const CY: i16 = 30;
 const TX: i16 = 4;
 const TY: i16 = 30;
-const PY: i16 = 390;
-const CELL: i16 = 28;
+const DEFAULT_SIZE: (u16, u16) = (700, 465);
+const MIN_SIZE: (u32, u32) = (350, 380);
+const MAX_SIZE: (u32, u32) = (2128, 2163);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    width: u16,
+    height: u16,
+    canvas: Rect,
+    palette_y: i16,
+    cell: i16,
+}
+impl Layout {
+    fn new(width: u16, height: u16) -> Self {
+        // Preserve the logical canvas and fit a proportional viewport inside
+        // the client. Resize never changes bitmap/undo/export dimensions.
+        let width = width.clamp(1, MAX_SIZE.0 as u16);
+        let height = height.clamp(1, MAX_SIZE.1 as u16);
+        let avail_w = u32::from(width.saturating_sub(80).max(1));
+        let avail_h = u32::from(height.saturating_sub(115).max(1));
+        let (dw, dh) = if avail_w * CH <= avail_h * CW {
+            (avail_w, (avail_w * CH / CW).max(1))
+        } else {
+            ((avail_h * CW / CH).max(1), avail_h)
+        };
+        let cell = ((i32::from(width) - i32::from(CX) - 58) / 14).clamp(1, 28) as i16;
+        Self {
+            width,
+            height,
+            canvas: Rect {
+                x: CX,
+                y: CY,
+                w: dw as u16,
+                h: dh as u16,
+            },
+            palette_y: height.saturating_sub(75) as i16,
+            cell,
+        }
+    }
+    fn point(self, x: i16, y: i16) -> Option<Point> {
+        if !self.canvas.contains(x, y) {
+            return None;
+        }
+        let x = i32::from(x - self.canvas.x) * CW as i32 / i32::from(self.canvas.w);
+        let y = i32::from(y - self.canvas.y) * CH as i32 / i32::from(self.canvas.h);
+        Some(Point { x, y })
+    }
+    fn swatch(self, index: usize) -> Rect {
+        Rect {
+            x: CX + (index / 2) as i16 * self.cell,
+            y: self.palette_y + (index % 2) as i16 * self.cell,
+            w: self.cell as u16,
+            h: self.cell as u16,
+        }
+    }
+    fn swatch_at(self, x: i16, y: i16) -> Option<usize> {
+        (0..28).find(|&i| self.swatch(i).contains(x, y))
+    }
+}
 struct Display {
     c: RustConnection,
     w: u32,
@@ -52,8 +109,8 @@ impl Display {
             root,
             0,
             0,
-            700,
-            465,
+            DEFAULT_SIZE.0,
+            DEFAULT_SIZE.1,
             0,
             WindowClass::INPUT_OUTPUT,
             0,
@@ -79,6 +136,20 @@ impl Display {
             AtomEnum::WM_NAME,
             AtomEnum::STRING,
             b"Paintbrush - (Untitled)",
+        )?
+        .check()?;
+        let mut hints = [0u32; 18];
+        hints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize
+        hints[5] = MIN_SIZE.0;
+        hints[6] = MIN_SIZE.1;
+        hints[7] = MAX_SIZE.0;
+        hints[8] = MAX_SIZE.1;
+        c.change_property32(
+            PropMode::REPLACE,
+            w,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
         )?
         .check()?;
         let font = c.generate_id()?;
@@ -181,8 +252,41 @@ impl Display {
         }
         Ok(())
     }
+    fn image_scaled(&self, rect: Rect, b: &Bitmap) -> R<()> {
+        if rect.w as u32 == b.width && rect.h as u32 == b.height {
+            return self.image(rect.x, rect.y, b);
+        }
+        let (w, h) = (usize::from(rect.w), usize::from(rect.h));
+        for row in (0..h).step_by(12) {
+            let rows = (h - row).min(12);
+            let mut bytes = Vec::with_capacity(w * rows * 4);
+            for y in row..row + rows {
+                let src = y * b.height as usize / h * b.width as usize;
+                for x in 0..w {
+                    let px = b.pixels[src + x * b.width as usize / w];
+                    bytes.extend_from_slice(&px.to_le_bytes());
+                }
+            }
+            self.c
+                .put_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.w,
+                    self.gc,
+                    rect.w,
+                    rows as u16,
+                    rect.x,
+                    rect.y + row as i16,
+                    0,
+                    self.depth,
+                    &bytes,
+                )?
+                .check()?;
+        }
+        Ok(())
+    }
     fn draw(
         &self,
+        layout: Layout,
         e: &Editor,
         r: &PaintResources,
         tool: usize,
@@ -191,14 +295,14 @@ impl Display {
         show_palette: bool,
         status: &str,
     ) -> R<()> {
-        self.fill(0, 0, 700, 465, 0xc0c0c0)?;
-        self.image(CX, CY, &e.canvas)?;
+        self.fill(0, 0, layout.width, layout.height, 0xc0c0c0)?;
+        self.image_scaled(layout.canvas, &e.canvas)?;
         self.outline(
             Rect {
                 x: CX - 1,
                 y: CY - 1,
-                w: CW as u16 + 1,
-                h: CH as u16 + 1,
+                w: layout.canvas.w + 1,
+                h: layout.canvas.h + 1,
             },
             0,
         )?;
@@ -245,15 +349,13 @@ impl Display {
         }
         if show_palette {
             for i in 0..28 {
-                let x = CX + (i / 2) as i16 * CELL;
-                let y = PY + (i % 2) as i16 * CELL;
-                self.fill(x, y, CELL as u16, CELL as u16, r.color(i).unwrap())?;
+                let swatch = layout.swatch(i);
+                self.fill(swatch.x, swatch.y, swatch.w, swatch.h, r.color(i).unwrap())?;
                 self.outline(
                     Rect {
-                        x,
-                        y,
-                        w: CELL as u16 - 1,
-                        h: CELL as u16 - 1,
+                        w: swatch.w.saturating_sub(1),
+                        h: swatch.h.saturating_sub(1),
+                        ..swatch
                     },
                     if e.foreground == i {
                         0x202020
@@ -262,11 +364,24 @@ impl Display {
                     },
                 )?;
             }
-            self.fill(478, PY, 32, 32, r.color(e.background).unwrap())?;
-            self.fill(470, PY, 25, 25, r.color(e.foreground).unwrap())?;
+            let sample_x = CX + 14 * layout.cell + 10;
+            self.fill(
+                sample_x + 8,
+                layout.palette_y,
+                32,
+                32,
+                r.color(e.background).unwrap(),
+            )?;
+            self.fill(
+                sample_x,
+                layout.palette_y,
+                25,
+                25,
+                r.color(e.foreground).unwrap(),
+            )?;
         }
-        self.text(4, 459, status, 0)?;
-        self.fill(0, 0, 700, 26, 0xd8d8d8)?;
+        self.text(4, layout.height.saturating_sub(6) as i16, status, 0)?;
+        self.fill(0, 0, layout.width, 26, 0xd8d8d8)?;
         for row in menu.bars() {
             self.outline(row.area, 0x707070)?;
             self.text(row.area.x + 7, row.area.y + 17, &row.label, 0)?;
@@ -303,17 +418,6 @@ impl Display {
         self.c.destroy_window(self.w)?.check()?;
         self.c.flush()?;
         Ok(())
-    }
-}
-fn point(x: i16, y: i16) -> Option<Point> {
-    let (x, y) = (x - CX, y - CY);
-    if x >= 0 && y >= 0 && x < CW as i16 && y < CH as i16 {
-        Some(Point {
-            x: i32::from(x),
-            y: i32::from(y),
-        })
-    } else {
-        None
     }
 }
 fn smoke(r: &PaintResources, e: &mut Editor) -> R<()> {
@@ -411,6 +515,7 @@ fn main() -> R<()> {
     let resources = PaintResources::load(root)?;
     let mut editor = Editor::new(CW, CH)?;
     let d = Display::new()?;
+    let mut layout = Layout::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1);
     let mut tool = resources.id(ToolKind::Brush).unwrap();
     let mut menu = State::new(resources.menu_for_editor(false));
     let mut points = Vec::new();
@@ -421,6 +526,7 @@ fn main() -> R<()> {
         smoke(&resources, &mut editor)?;
         menu = State::new(resources.menu_for_editor(true));
         d.draw(
+            layout,
             &editor,
             &resources,
             tool,
@@ -439,6 +545,7 @@ fn main() -> R<()> {
         return d.close();
     }
     d.draw(
+        layout,
         &editor,
         &resources,
         tool,
@@ -450,6 +557,7 @@ fn main() -> R<()> {
     loop {
         match d.c.wait_for_event()? {
             Event::Expose(e) if e.count == 0 => d.draw(
+                layout,
                 &editor,
                 &resources,
                 tool,
@@ -458,6 +566,25 @@ fn main() -> R<()> {
                 show_palette,
                 &status,
             )?,
+            Event::ConfigureNotify(e) if e.window == d.w => {
+                let next = Layout::new(e.width, e.height);
+                if next != layout {
+                    // Any pending drag used the former inverse transform.
+                    // Cancel it rather than drawing a jump after resize.
+                    points.clear();
+                    layout = next;
+                    d.draw(
+                        layout,
+                        &editor,
+                        &resources,
+                        tool,
+                        &menu,
+                        show_tools,
+                        show_palette,
+                        &status,
+                    )?;
+                }
+            }
             Event::ButtonPress(e) if e.detail == 1 || e.detail == 3 => {
                 let (x, y) = (e.event_x, e.event_y);
                 if e.detail == 3 && !points.is_empty() {
@@ -508,24 +635,19 @@ fn main() -> R<()> {
                     editor.thickness =
                         1u16 << ((y - TY - resources.toolbar.height as i16 - 6) / 11).min(3);
                     status = format!("Line size {}", editor.thickness);
-                } else if show_palette
-                    && x >= CX
-                    && x < CX + 14 * CELL
-                    && y >= PY
-                    && y < PY + 2 * CELL
-                {
-                    let idx = ((x - CX) / CELL * 2 + (y - PY) / CELL) as usize;
+                } else if let Some(idx) = show_palette.then(|| layout.swatch_at(x, y)).flatten() {
                     if e.detail == 1 {
-                        editor.foreground = idx
+                        editor.foreground = idx;
                     } else {
-                        editor.background = idx
+                        editor.background = idx;
                     }
                 } else if e.detail == 1 {
-                    if let Some(p) = point(x, y) {
+                    if let Some(p) = layout.point(x, y) {
                         points = vec![p];
                     }
                 }
                 d.draw(
+                    layout,
                     &editor,
                     &resources,
                     tool,
@@ -537,7 +659,7 @@ fn main() -> R<()> {
             }
             Event::MotionNotify(e) if !points.is_empty() => {
                 if points.len() < 4095 {
-                    if let Some(p) = point(e.event_x, e.event_y) {
+                    if let Some(p) = layout.point(e.event_x, e.event_y) {
                         if points.last() != Some(&p) {
                             points.push(p);
                         }
@@ -545,7 +667,7 @@ fn main() -> R<()> {
                 }
             }
             Event::ButtonRelease(e) if e.detail == 1 && !points.is_empty() => {
-                if let Some(p) = point(e.event_x, e.event_y) {
+                if let Some(p) = layout.point(e.event_x, e.event_y) {
                     points.push(p);
                 }
                 let shift = e.state.contains(KeyButMask::SHIFT);
@@ -563,6 +685,7 @@ fn main() -> R<()> {
                 points.clear();
                 menu = State::new(resources.menu_for_editor(editor.undo_available()));
                 d.draw(
+                    layout,
                     &editor,
                     &resources,
                     tool,
@@ -590,6 +713,7 @@ fn main() -> R<()> {
                     menu = State::new(resources.menu_for_editor(false));
                 }
                 d.draw(
+                    layout,
                     &editor,
                     &resources,
                     tool,

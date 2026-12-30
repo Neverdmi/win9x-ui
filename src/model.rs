@@ -104,6 +104,35 @@ impl State {
             })
             .collect()
     }
+    /// Minimum client extent required to display every unscrolled menu path.
+    pub fn minimum_extent(&self) -> (u16, u16) {
+        fn visit(entries: &[Entry], x: u32, y: u32, extent: &mut (u32, u32)) {
+            let width = u32::from(entries.iter().map(entry_width).max().unwrap_or(50).max(140));
+            let mut yy = y;
+            for entry in entries {
+                if let Entry::Popup { entries: child, .. } = entry {
+                    visit(child, x.saturating_add(width), yy, extent);
+                }
+                yy = yy.saturating_add(u32::from(if matches!(entry, Entry::Separator) {
+                    SEP_H
+                } else {
+                    ROW_H
+                }));
+            }
+            extent.0 = extent.0.max(x.saturating_add(width));
+            extent.1 = extent.1.max(yy);
+        }
+        let mut extent = (0, u32::from(BAR_H));
+        let mut x = 0u32;
+        for entry in &self.menu.entries {
+            if let Entry::Popup { entries, .. } = entry {
+                visit(entries, x, u32::from(BAR_H), &mut extent);
+            }
+            x = x.saturating_add(u32::from(entry_width(entry)));
+            extent.0 = extent.0.max(x);
+        }
+        (extent.0.min(4000) as u16, extent.1.min(4000) as u16)
+    }
     fn entries_at(&self, path: &[usize]) -> Option<&[Entry]> {
         let mut entries = &self.menu.entries[..];
         for &i in path {

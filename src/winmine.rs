@@ -7,7 +7,7 @@ use std::{
 use win31_linux::{
     model::{Action, State, BAR_H},
     resource::read_menu,
-    winmine_bitmap::{upload, Bitmap},
+    winmine_bitmap::{set_minimum_size, upload, Bitmap, ClassicCanvas},
 };
 use x11rb::{
     connection::Connection,
@@ -397,6 +397,8 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
     let black = screen.black_pixel;
     let dimensions = |s: &Snapshot| (s.width * 16 + 24, s.height * 16 + 67 + BAR_H);
     let (w, h) = dimensions(&g.snapshot());
+    let (mut actual_w, mut actual_h) = (w, h);
+    let mut canvas = ClassicCanvas::new(&c, screen.root, screen.root_depth, w, h)?;
     c.create_window(
         x11rb::COPY_DEPTH_FROM_PARENT,
         win,
@@ -433,33 +435,41 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
         AtomEnum::STRING,
         title.as_bytes(),
     )?;
+    set_minimum_size(&c, win, (w / 2).max(96), (h / 2).max(110))?;
     c.map_window(win)?.check()?;
     let mut mono = false;
     let mut sprites = Sprites::new(&c, screen, root, mono)?;
-    let copy = |p: u32, x: i16, y: i16, w: u16, h: u16| -> Result<()> {
-        c.copy_area(p, win, gc, 0, 0, x, y, w, h)?;
-        Ok(())
-    };
-    let fill = |x: i16, y: i16, w: u16, h: u16, p: u32| -> Result<()> {
-        c.change_gc(gc, &ChangeGCAux::new().foreground(p))?;
-        c.poly_fill_rectangle(
-            win,
-            gc,
-            &[Rectangle {
-                x,
-                y,
-                width: w,
-                height: h,
-            }],
-        )?;
-        Ok(())
-    };
-    let text = |x: i16, y: i16, s: &str| -> Result<()> {
-        c.change_gc(gc, &ChangeGCAux::new().foreground(black).background(color))?;
-        c.image_text8(win, gc, x, y, s.as_bytes())?;
-        Ok(())
-    };
-    let draw = |g: &Game, sprites: &Sprites, state: &State| -> Result<()> {
+    let draw = |g: &Game,
+                sprites: &Sprites,
+                state: &State,
+                canvas: &ClassicCanvas,
+                actual_w: u16,
+                actual_h: u16|
+     -> Result<()> {
+        let drawable = canvas.drawable();
+        let copy = |p: u32, x: i16, y: i16, w: u16, h: u16| -> Result<()> {
+            c.copy_area(p, drawable, gc, 0, 0, x, y, w, h)?;
+            Ok(())
+        };
+        let fill = |x: i16, y: i16, w: u16, h: u16, p: u32| -> Result<()> {
+            c.change_gc(gc, &ChangeGCAux::new().foreground(p))?;
+            c.poly_fill_rectangle(
+                drawable,
+                gc,
+                &[Rectangle {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                }],
+            )?;
+            Ok(())
+        };
+        let text = |x: i16, y: i16, s: &str| -> Result<()> {
+            c.change_gc(gc, &ChangeGCAux::new().foreground(black).background(color))?;
+            c.image_text8(drawable, gc, x, y, s.as_bytes())?;
+            Ok(())
+        };
         let s = g.snapshot();
         let (w, h) = dimensions(&s);
         fill(0, 0, w, h, color)?;
@@ -530,23 +540,23 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
                 }
             }
         }
-        c.flush()?;
+        canvas.present(&c, win, gc, actual_w, actual_h, color)?;
         Ok(())
     };
     if smoke {
-        draw(&g, &sprites, &state)?;
+        draw(&g, &sprites, &state, &canvas, actual_w, actual_h)?;
         let a = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, w, h, u32::MAX)?
             .reply()?
             .data;
         g.guess(1, 1);
-        draw(&g, &sprites, &state)?;
+        draw(&g, &sprites, &state, &canvas, actual_w, actual_h)?;
         let b = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, w, h, u32::MAX)?
             .reply()?
             .data;
         g.reveal(3, 3, false);
-        draw(&g, &sprites, &state)?;
+        draw(&g, &sprites, &state, &canvas, actual_w, actual_h)?;
         let d = c
             .get_image(ImageFormat::Z_PIXMAP, win, 0, 0, w, h, u32::MAX)?
             .reply()?
@@ -573,6 +583,10 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
                     return Ok(())
                 }
                 Event::DestroyNotify(_) => return Ok(()),
+                Event::ConfigureNotify(e) if e.window == win => {
+                    actual_w = e.width;
+                    actual_h = e.height;
+                }
                 Event::KeyPress(e) => {
                     let keys = c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
                     if keys.contains(&0xff1b) {
@@ -583,8 +597,16 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
                     }
                 }
                 Event::ButtonPress(e) => {
+                    let before = dimensions(&g.snapshot());
+                    let Some((click_x, click_y)) = canvas
+                        .viewport(actual_w, actual_h)
+                        .logical(e.event_x, e.event_y)
+                    else {
+                        state.close();
+                        continue;
+                    };
                     let old = state.is_open();
-                    match state.click(e.event_x, e.event_y) {
+                    match state.click(click_x, click_y) {
                         Action::Command(cmd) => match cmd.as_str() {
                             "IDM_NEW" => g.reset(g.level()),
                             "IDM_BEGIN" => g.reset(Level::Beginner),
@@ -610,15 +632,15 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
                         Action::None if !old => {
                             let s = g.snapshot();
                             let (w, _) = dimensions(&s);
-                            if e.event_y >= BAR_H as i16 + 16
-                                && e.event_y < BAR_H as i16 + 40
-                                && e.event_x >= (w as i16 - 24) / 2
-                                && e.event_x < (w as i16 + 24) / 2
+                            if click_y >= BAR_H as i16 + 16
+                                && click_y < BAR_H as i16 + 40
+                                && click_x >= (w as i16 - 24) / 2
+                                && click_x < (w as i16 + 24) / 2
                             {
                                 g.reset(g.level());
-                            } else if e.event_x >= 12 && e.event_y >= BAR_H as i16 + 55 {
-                                let x = ((e.event_x - 12) / 16 + 1) as u16;
-                                let y = ((e.event_y - BAR_H as i16 - 55) / 16 + 1) as u16;
+                            } else if click_x >= 12 && click_y >= BAR_H as i16 + 55 {
+                                let x = ((click_x - 12) / 16 + 1) as u16;
+                                let y = ((click_y - BAR_H as i16 - 55) / 16 + 1) as u16;
                                 if e.detail == 3 {
                                     g.guess(x, y);
                                 } else if e.detail == 1 || e.detail == 2 {
@@ -638,23 +660,38 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
                         _ => {}
                     }
                     let (w, h) = dimensions(&g.snapshot());
-                    c.configure_window(
-                        win,
-                        &ConfigureWindowAux::new()
-                            .width(u32::from(w))
-                            .height(u32::from(h)),
-                    )?;
+                    if before != (w, h) {
+                        canvas.set_size(&c, screen.root, w, h)?;
+                        let minimum = ((w / 2).max(96), (h / 2).max(110));
+                        set_minimum_size(&c, win, minimum.0, minimum.1)?;
+                        // Only difficulty changes may request a new natural size. A
+                        // reveal, flag, timer tick, or window resize never does.
+                        let desired = if (actual_w, actual_h) == before {
+                            (w, h)
+                        } else {
+                            (actual_w.max(minimum.0), actual_h.max(minimum.1))
+                        };
+                        if desired != (actual_w, actual_h) {
+                            c.configure_window(
+                                win,
+                                &ConfigureWindowAux::new()
+                                    .width(u32::from(desired.0))
+                                    .height(u32::from(desired.1)),
+                            )?;
+                        }
+                    }
                 }
                 _ => {}
             }
         }
         if Instant::now() >= next {
+            let before = g.seconds;
             g.tick();
-            dirty = true;
+            dirty |= g.seconds != before;
             next = Instant::now() + Duration::from_secs(1);
         }
         if dirty {
-            draw(&g, &sprites, &state)?;
+            draw(&g, &sprites, &state, &canvas, actual_w, actual_h)?;
             dirty = false;
         }
         std::thread::sleep(Duration::from_millis(20));

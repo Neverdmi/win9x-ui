@@ -8,3 +8,5 @@ target/release/write-native --proof
 xvfb-run -a target/release/write-native local-original/apps/write --smoke
 target/release/write-native local-original/apps/write --input /path/to/input.txt --out /path/to/new-output.txt
 ```
+
+The text viewport reflows at the current width; cursor navigation, scrolling, and pointer hit-testing share the actual wrapped line map.

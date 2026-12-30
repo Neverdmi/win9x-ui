@@ -1,5 +1,7 @@
+#[path = "../winmine.rs"]
+mod winmine;
 use std::{error::Error, path::Path};
-use win31_linux::winmine::{proof, run};
+use winmine::{proof, run};
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if a == ["--proof"] {

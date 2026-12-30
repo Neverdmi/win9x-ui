@@ -1,5 +1,7 @@
+#[path = "../win16_user_gdi_original.rs"]
+mod original;
 use win31_linux::win16_user_gdi::{
-    original, ColorRef, GdiHost, Handle, Object, Rect, UserHost, WindowFlags, NULL,
+    ColorRef, GdiHost, Handle, Object, Rect, UserHost, WindowFlags, NULL,
 };
 
 fn run() -> Result<(), String> {

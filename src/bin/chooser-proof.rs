@@ -1,5 +1,7 @@
+#[path = "../chooser_abi.rs"]
+mod chooser_abi;
+use chooser_abi::{proof, ChooserIds};
 use win31_linux::abi::Defines;
-use win31_linux::chooser_abi::{proof, ChooserIds};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let paths: Vec<_> = std::env::args().skip(1).collect();

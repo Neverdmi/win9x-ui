@@ -1,8 +1,10 @@
 //! X11 Cardfile text view, with original native sorted index and search.
+#[path = "../cardfile_host.rs"]
+mod cardfile_host;
+use cardfile_host::{self as cf, Cardfile};
 use std::{error::Error, path::PathBuf};
 use win31_linux::{
     abi::Defines,
-    cardfile_host::{self as cf, Cardfile},
     model::{Action, State},
     resource::parse_menu,
 };

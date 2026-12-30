@@ -1,8 +1,8 @@
+#[path = "../pbrush.rs"]
+mod pbrush;
+use pbrush::{original, Bitmap, Editor, PaintResources, Point, ToolKind};
 use std::{error::Error, path::PathBuf};
-use win31_linux::{
-    model::{Action, Rect, State},
-    pbrush::{original, Bitmap, Editor, PaintResources, Point, ToolKind},
-};
+use win31_linux::model::{Action, Rect, State};
 use x11rb::{
     connection::Connection,
     protocol::{xproto::*, Event},

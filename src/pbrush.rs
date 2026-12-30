@@ -1,11 +1,11 @@
 //! Native Paintbrush host. The original source bodies are optional local C objects.
-use crate::abi::Defines;
-use crate::resource::{self, Entry, Menu};
-pub use crate::win16_frame::Bitmap;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+use win31_linux::abi::Defines;
+use win31_linux::resource::{self, Entry, Menu};
+pub use win31_linux::win16_frame::Bitmap;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
@@ -46,7 +46,7 @@ fn read32(b: &[u8], o: usize) -> Result<u32, String> {
 /// Original resource files may use core or info-header bitmaps. The shared
 /// frame decoder handles monochrome/4bpp; the additional formats serve wallpaper.
 pub fn read_bitmap(bytes: &[u8]) -> Result<Bitmap, String> {
-    if let Ok(b) = crate::win16_frame::read_bitmap(bytes) {
+    if let Ok(b) = win31_linux::win16_frame::read_bitmap(bytes) {
         return Ok(b);
     }
     if bytes.get(..2) != Some(b"BM") || bytes.len() > 16 * 1024 * 1024 {

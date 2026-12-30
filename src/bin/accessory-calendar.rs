@@ -1,8 +1,10 @@
 //! X11 view of the locally linked original Calendar model and external resources.
+#[path = "../calendar_host.rs"]
+mod calendar_host;
+use calendar_host::{self as cal, Calendar, Date, Locale, Rect, Snapshot};
 use std::{error::Error, path::Path};
 use win31_linux::{
     abi::Defines,
-    calendar_host::{self as cal, Calendar, Date, Locale, Rect, Snapshot},
     model::{Action, State, BAR_H},
     resource::read_menu,
 };

@@ -5,43 +5,13 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use crate::abi::Defines;
-
 const WM_INITDIALOG: u16 = 0x0110;
 const WM_COMMAND: u16 = 0x0111;
 const HELP_MESSAGE: u16 = 0xc123;
 const IDOK: u16 = 1;
 const IDCANCEL: u16 = 2;
 
-#[derive(Clone, Copy, Debug)]
-pub struct ChooserIds {
-    pub group: u16,
-    pub item: u16,
-    pub help: u16,
-    pub type_group: u16,
-    pub type_item: u16,
-}
-impl ChooserIds {
-    pub fn from_headers(progman: &Defines, dialog: &Defines) -> Option<Self> {
-        Some(Self {
-            group: dialog.resolve("IDD_GROUP")?,
-            item: dialog.resolve("IDD_ITEM")?,
-            help: dialog.resolve("IDD_HELP")?,
-            type_group: progman.resolve("TYPE_GROUP")?,
-            type_item: progman.resolve("TYPE_ITEM")?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
-    pub selection: u16,
-    pub checked: Option<u16>,
-    pub group_enabled: bool,
-    pub item_enabled: bool,
-    pub dialog_result: Option<bool>,
-    pub help_count: u32,
-}
+pub use win31_linux::chooser_types::{ChooserIds, Snapshot};
 
 struct Host {
     ids: ChooserIds,

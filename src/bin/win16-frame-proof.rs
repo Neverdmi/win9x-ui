@@ -1,4 +1,6 @@
-use win31_linux::win16_frame::{original, CaptionStyle, FrameRect, FrameTheme, PushButton};
+#[path = "../win16_frame_original.rs"]
+mod original;
+use win31_linux::win16_frame::{CaptionStyle, FrameRect, FrameTheme, PushButton};
 
 fn main() -> Result<(), String> {
     let a: Vec<_> = std::env::args().skip(1).collect();

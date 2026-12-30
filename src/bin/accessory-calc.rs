@@ -1,9 +1,8 @@
+#[path = "../accessory_calc.rs"]
+mod accessory_calc;
+use accessory_calc::{proof, run_x11, Resources, Session};
 use std::{error::Error, path::Path};
-use win31_linux::{
-    accessory_calc::{proof, run_x11, Resources, Session},
-    dialog::read_dialog,
-    resource::read_menu,
-};
+use win31_linux::{dialog::read_dialog, resource::read_menu};
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     if a.len() < 2 || a.len() > 3 {

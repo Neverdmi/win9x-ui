@@ -22,16 +22,7 @@ The complete application inventory and individual milestone limitations are trac
 | Calculator | Original key hit testing, command dispatcher and decimal/scientific arithmetic |
 | X11 session host | Native window mapping, lifecycle, original USER frames, drag and cooperative close; ten simultaneous windows tested |
 
-The verified session launches multiple applications through actual Program Manager group hit-testing. This is not yet a complete replacement desktop: full non-client controls, original font mapping, full application commands, file operations, real system settings, printing, clipboard, MDI, and native Wayland are still incomplete. The X11 applications can use Xwayland when available.
-
-## Build the independent Rust host
-
-```sh
-cargo build --locked --release
-cargo test --locked
-```
-
-This builds the generic resource probe and experimental X11 window host. Each original-handler target must be built **separately** with the matching private object and feature. Enabling all features in one build is deliberately unsupported: the original Win16 applications can export overlapping symbol names. See the per-component instructions below.
+The verified session launches multiple applications through actual Program Manager group hit-testing. This is not yet a complete replacement desktop: some advanced non-client controls, original font mapping, full application commands, file operations, printing, clipboard, MDI, and native Wayland remain incomplete. The X11 applications can use Xwayland when available.
 
 ## Build and start the full X11 desktop (Debian x86-64)
 
@@ -41,31 +32,22 @@ Install the dependencies once:
 sudo apt install build-essential python3 rustc cargo libx11-dev libxtst-dev xorg xinit xvfb xauth xserver-xephyr xfonts-base
 ```
 
-From the checkout, compile and install the small Rust session launcher:
+From the checkout, one standard Cargo command builds every application and the launcher:
 
 ```sh
-cargo build --locked --release --no-default-features --bin winui
+cargo build --locked --release
 sudo install -m 755 target/release/winui /usr/local/bin/winui
 ```
 
-Build the original-handler applications once (skip this if the earlier
-`python3 tools/local-desktop.py build local-original ../win31-build` completed):
+Cargo compiles the shared Rust library only once, prepares original C objects
+internally, and links each executable with its own object. No separate build
+commands or manual linker arguments are needed. Interrupted builds can be
+continued with the same Cargo command.
 
-```sh
-python3 tools/local-desktop.py build local-original ../win31-build
-```
-
-The build prints overall component progress (1/26, 2/26, etc.). Cargo dependencies
-are cached in one shared target directory; each original component is linked
-separately. If you interrupted a previous build, do not delete its directory:
-
-```sh
-python3 tools/local-desktop.py build local-original ../win31-build --resume
-```
-
-This verifies and reuses completed binaries. Older builds can be adopted when
-their copied executable matches its original build output; only resume a
-trusted build from the same source checkout.
+To build only the independent Rust host without the native application objects,
+use `cargo build --locked --release --no-default-features --features x11`.
+The legacy development builder remains available when working on individual
+components.
 
 At a **local text console**, start a real Xorg desktop:
 
@@ -104,6 +86,28 @@ If you moved the checkout or use different output directories, set WINUI_ROOT,
 WINUI_BUILD_DIR and WINUI_SESSION_DIR to those absolute paths. Defaults are the
 checkout and its sibling win31-build / win31-session directories.
 See [Native X11 session runner](docs/native-x11-session.md) for details.
+
+## Modern desktop controls
+
+- Drag a window border/corner to resize. Double-click the title to maximize/restore.
+- **Alt+Tab** switches windows (also restores minimized windows).
+- **Alt+F4** requests cooperative close.
+- **Super+Up / Super+Down** maximize/restore or minimize.
+- **Super+Return** opens Terminal with a real local interactive Bash.
+- **Super+S** opens Settings.
+
+Open the Settings button in Control Panel to manage saved Wi-Fi connections and
+radio state, XRandR display modes, volume, keyboard shortcuts and system memory.
+The settings page uses available Linux backends and reports unavailable services
+rather than pretending they work. See [Modern Control Panel](docs/modern-control-panel.md)
+and [window management](docs/window-management.md).
+
+The long-lived desktop supervisor is now Rust. To measure per-process memory
+without confusing it with Debian's total consumption (PSS where accessible):
+
+```sh
+python3 tools/memory-report.py
+```
 
 ## Run original menu resource probe
 

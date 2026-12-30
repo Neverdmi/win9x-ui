@@ -1,5 +1,7 @@
+#[path = "../accessory_notepad.rs"]
+mod accessory_notepad;
+use accessory_notepad::{proof, read_input, run_x11, Session};
 use std::{error::Error, path::Path};
-use win31_linux::accessory_notepad::{proof, read_input, run_x11, Session};
 use win31_linux::resource::read_menu;
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Vec<String> = std::env::args().skip(1).collect();

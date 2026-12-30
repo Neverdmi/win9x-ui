@@ -1,15 +1,15 @@
 //! Native host for original Klondike game rules, deck/deal/move state and card assets.
-use crate::{
-    model::{Action, State, BAR_H},
-    resource::read_menu,
-    winmine_bitmap::{upload, Bitmap},
-};
 use std::{
     collections::BTreeMap,
     error::Error,
     path::Path,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
+};
+use win31_linux::{
+    model::{Action, State, BAR_H},
+    resource::read_menu,
+    winmine_bitmap::{upload, Bitmap},
 };
 use x11rb::{
     connection::Connection,

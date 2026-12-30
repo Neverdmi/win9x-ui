@@ -1,5 +1,7 @@
+#[path = "../accessory_clock.rs"]
+mod accessory_clock;
+use accessory_clock::{read_table, read_title, run};
 use std::{error::Error, path::Path};
-use win31_linux::accessory_clock::{read_table, read_title, run};
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let smoke = args.len() == 3 && args[2] == "--smoke";

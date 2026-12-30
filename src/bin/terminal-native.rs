@@ -1,6 +1,12 @@
 #[path = "../terminal_abi.rs"]
 mod host;
-use std::error::Error;
+#[path = "../terminal_pty.rs"]
+mod pty;
+use std::{
+    error::Error,
+    thread,
+    time::{Duration, Instant},
+};
 use win31_linux::{
     model::{Action, Rect, State},
     resource::{read_menu, Entry},
@@ -114,7 +120,7 @@ impl Paint<'_> {
         Ok(())
     }
 }
-fn draw(p: &Paint<'_>, state: &State) -> Res<()> {
+fn draw(p: &Paint<'_>, state: &State, live: bool) -> Res<()> {
     p.fill(
         Rect {
             x: 0,
@@ -190,7 +196,11 @@ fn draw(p: &Paint<'_>, state: &State) -> Res<()> {
     p.text(
         5,
         434,
-        b"Scratch transcript; no connection or device access.",
+        if live {
+            b"Bash - local terminal"
+        } else {
+            b"Scratch transcript; no connection or device access."
+        },
         p.black,
         p.gray,
     )?;
@@ -210,19 +220,108 @@ fn draw(p: &Paint<'_>, state: &State) -> Res<()> {
     p.c.flush()?;
     Ok(())
 }
+
+fn key_bytes(k: u32, ctrl: bool, alt: bool) -> Vec<u8> {
+    let mut result = if ctrl {
+        match k {
+            0x20 | 0x40 => vec![0],
+            0x41..=0x5f | 0x61..=0x7a => vec![(k as u8) & 0x1f],
+            0x3f => vec![0x7f],
+            _ => vec![],
+        }
+    } else {
+        match k {
+            0xff1b => vec![27],
+            0xff0d | 0xff8d => vec![13],
+            0xff08 => vec![127],
+            0xff09 => vec![9],
+            0xff51 => b"\x1b[D".to_vec(),
+            0xff52 => b"\x1b[A".to_vec(),
+            0xff53 => b"\x1b[C".to_vec(),
+            0xff54 => b"\x1b[B".to_vec(),
+            0xff50 => b"\x1b[H".to_vec(),
+            0xff57 => b"\x1b[F".to_vec(),
+            0xff63 => b"\x1b[2~".to_vec(),
+            0xffff => b"\x1b[3~".to_vec(),
+            0xff55 => b"\x1b[5~".to_vec(),
+            0xff56 => b"\x1b[6~".to_vec(),
+            32..=126 => vec![k as u8],
+            _ => vec![],
+        }
+    };
+    if alt && !result.is_empty() && result[0] != 27 {
+        result.insert(0, 27);
+    }
+    result
+}
+fn screen_text() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for r in 0..host::ROWS {
+        bytes.extend(host::row(r));
+        bytes.push(b'\n');
+    }
+    bytes
+}
+fn wait_marker(shell: &mut pty::Shell, output: &mut pty::Output, marker: &[u8]) -> Res<()> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let (_, ended) = shell.pump(output)?;
+        if screen_text().windows(marker.len()).any(|w| w == marker) {
+            return Ok(());
+        }
+        if ended {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!(
+        "missing PTY marker {:?}: {}",
+        String::from_utf8_lossy(marker),
+        String::from_utf8_lossy(&screen_text())
+    )
+    .into())
+}
+fn pty_proof() -> Res<()> {
+    host::reset();
+    let mut shell = pty::Shell::start()?;
+    let mut output = pty::Output::default();
+    assert_eq!(key_bytes(b'c' as u32, true, false), [3]);
+    assert_eq!(key_bytes(0xff52, false, false), b"\x1b[A");
+    assert_eq!(key_bytes(0xff08, false, false), [127]);
+    shell.send(b"tty; printf 'WIN31_%s\\n' 'PTY_LIVE'\r")?;
+    wait_marker(&mut shell, &mut output, b"WIN31_PTY_LIVE")?;
+    assert!(screen_text().windows(9).any(|w| w == b"/dev/pts/"));
+    shell.send(b"sleep 30\r")?;
+    thread::sleep(Duration::from_millis(250));
+    shell.send(&key_bytes(b'c' as u32, true, false))?;
+    shell.send(b"printf 'WIN31_%s\\n' 'INTERRUPTED'\r")?;
+    wait_marker(&mut shell, &mut output, b"WIN31_INTERRUPTED")?;
+    println!("TERMINAL_PTY_PASS actual Bash, controlling PTY, output parser, Ctrl+C");
+    Ok(())
+}
+
 fn main() -> Res<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--proof"] {
         proof();
         return Ok(());
     }
-    if args.is_empty() || args.len() > 2 || args.len() == 2 && args[1] != "--smoke" {
-        return Err("usage: terminal-native DYNACOMM.RC [--smoke]".into());
+    if args == ["--pty-proof"] {
+        return pty_proof();
     }
+    if args.is_empty()
+        || args.len() > 2
+        || args.len() == 2
+            && !matches!(args[1].as_str(), "--smoke" | "--scratch" | "--pty-x11-test")
+    {
+        return Err("usage: terminal-native DYNACOMM.RC [--scratch|--smoke|--pty-x11-test]".into());
+    }
+    let smoke = args.get(1).is_some_and(|a| a == "--smoke");
+    let test_screen = args.get(1).is_some_and(|a| a == "--pty-x11-test");
+    let live = !smoke && args.get(1).is_none_or(|a| a != "--scratch");
     let mut menu = read_menu(&args[0], "Terminal")?;
     mark(&mut menu.entries);
     let mut state = State::new(menu);
-    demo();
     let (c, n) = x11rb::connect(None)?;
     let s = &c.setup().roots[n];
     let w = c.generate_id()?;
@@ -259,6 +358,15 @@ fn main() -> Res<()> {
         b"Terminal",
     )?
     .check()?;
+    let test_atom = if test_screen {
+        Some(
+            c.intern_atom(false, b"_WIN31_TERMINAL_TEST_SCREEN")?
+                .reply()?
+                .atom,
+        )
+    } else {
+        None
+    };
     let font = c.generate_id()?;
     c.open_font(font, b"fixed")?.check()?;
     c.create_gc(gc, w, &CreateGCAux::new().font(font))?
@@ -272,54 +380,111 @@ fn main() -> Res<()> {
         black: s.black_pixel,
         white: s.white_pixel,
     };
-    draw(&p, &state)?;
-    if args.len() == 2 {
+    let mut shell = if live {
+        host::reset();
+        Some(pty::Shell::start()?)
+    } else {
+        demo();
+        None
+    };
+    let mut output = pty::Output::default();
+    draw(&p, &state, live)?;
+    if smoke {
         assert_eq!(host::row(5)[2], b'C');
         host::feed(b"Test");
-        draw(&p, &state)?;
+        draw(&p, &state, false)?;
         assert_eq!(c.get_geometry(w)?.reply()?.width, 500);
         println!("TERMINAL_ORIGINAL_X11_PASS");
         return Ok(());
     }
-    loop {
-        match c.wait_for_event()? {
-            Event::ButtonPress(e) if e.detail == 1 => {
-                if let Action::Command(id) = state.click(e.event_x, e.event_y) {
-                    match id.as_str() {
-                        "FMEXIT" => break,
-                        "FMNEW" => demo(),
-                        "EMCLEAR" => host::clear(),
-                        _ => {}
-                    }
-                }
+    'event_loop: loop {
+        let mut dirty = false;
+        if let Some(pty) = &mut shell {
+            let (changed, ended) = pty.pump(&mut output)?;
+            dirty |= changed;
+            if ended {
+                break;
             }
-            Event::KeyPress(e) => {
-                let keys = c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
-                let idx = usize::from(e.state.contains(x11rb::protocol::xproto::KeyButMask::SHIFT));
-                let k = keys.get(idx).or(keys.first()).copied().unwrap_or(0);
-                match k {
-                    0xff1b => {
-                        if state.is_open() {
-                            state.close();
-                        } else {
-                            break;
+        }
+        // Never block on X11 while the child has terminal output.
+        for _ in 0..32 {
+            let Some(event) = c.poll_for_event()? else {
+                break;
+            };
+            dirty = true;
+            match event {
+                Event::ButtonPress(e) if e.detail == 1 => {
+                    if let Action::Command(id) = state.click(e.event_x, e.event_y) {
+                        match id.as_str() {
+                            "FMEXIT" => break 'event_loop,
+                            "FMNEW" => {
+                                if live {
+                                    drop(shell.take());
+                                    host::reset();
+                                    output = pty::Output::default();
+                                    shell = Some(pty::Shell::start()?);
+                                } else {
+                                    demo();
+                                }
+                            }
+                            "EMCLEAR" => host::clear(),
+                            _ => {}
                         }
                     }
-                    0xff0d => host::feed(b"\r\n"),
-                    0xff08 => host::feed(b"\x08"),
-                    0xff09 => host::feed(b"\t"),
-                    0xff51 => host::feed(b"\x1b[D"),
-                    0xff52 => host::feed(b"\x1b[A"),
-                    0xff53 => host::feed(b"\x1b[C"),
-                    0xff54 => host::feed(b"\x1b[B"),
-                    32..=126 => host::feed(&[k as u8]),
-                    _ => {}
                 }
+                Event::KeyPress(e) => {
+                    use x11rb::protocol::xproto::KeyButMask;
+                    let keys = c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
+                    let base = keys.first().copied().unwrap_or(0);
+                    let shift = e.state.contains(KeyButMask::SHIFT);
+                    let caps = e.state.contains(KeyButMask::LOCK)
+                        && (b'a' as u32..=b'z' as u32).contains(&base);
+                    let k = keys
+                        .get(usize::from(shift ^ caps))
+                        .copied()
+                        .filter(|k| *k != 0)
+                        .unwrap_or(base);
+                    if k == 0xff1b && state.is_open() {
+                        state.close();
+                    } else if let Some(pty) = &mut shell {
+                        pty.send(&key_bytes(
+                            k,
+                            e.state.contains(KeyButMask::CONTROL),
+                            e.state.contains(KeyButMask::MOD1),
+                        ))?;
+                    } else {
+                        match k {
+                            0xff1b => break 'event_loop,
+                            0xff0d => host::feed(b"\r\n"),
+                            0xff08 => host::feed(b"\x08"),
+                            0xff09 => host::feed(b"\t"),
+                            0xff51 => host::feed(b"\x1b[D"),
+                            0xff52 => host::feed(b"\x1b[A"),
+                            0xff53 => host::feed(b"\x1b[C"),
+                            0xff54 => host::feed(b"\x1b[B"),
+                            32..=126 => host::feed(&[k as u8]),
+                            _ => {}
+                        }
+                    }
+                }
+                Event::ClientMessage(e) if e.type_ == proto && e.data.as_data32()[0] == delete => {
+                    break 'event_loop
+                }
+                _ => {}
             }
-            Event::ClientMessage(e) if e.type_ == proto && e.data.as_data32()[0] == delete => break,
-            _ => {}
         }
-        draw(&p, &state)?;
+        if dirty {
+            draw(&p, &state, live)?;
+            // Opt-in test instrumentation limited to isolated Xvfb testing.
+            // A normal shell window never publishes its terminal contents.
+            if let Some(atom) = test_atom {
+                c.change_property8(PropMode::REPLACE, w, atom, AtomEnum::STRING, &screen_text())?
+                    .check()?;
+                c.flush()?;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     Ok(())
 }

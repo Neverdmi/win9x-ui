@@ -296,6 +296,17 @@ fn draw(
         d.draw_rect(r.area, d.dark, false)?;
         d.text(r.area.x + 8, 18, &r.label, d.black)?;
     }
+    d.draw_rect(
+        Rect {
+            x: d.w.saturating_sub(90) as i16,
+            y: 1,
+            w: 88,
+            h: 23,
+        },
+        d.dark,
+        false,
+    )?;
+    d.text(d.w.saturating_sub(84) as i16, 17, "Settings...", d.black)?;
     for panel in menu.panels() {
         for r in panel {
             d.draw_rect(r.area, d.gray, true)?;
@@ -356,6 +367,13 @@ pub fn run(
                     d.h = e.height;
                 }
                 Event::ButtonPress(e) if e.detail == 1 => {
+                    if !menu.is_open()
+                        && e.event_y < 26
+                        && e.event_x >= d.w.saturating_sub(90) as i16
+                    {
+                        modern_window(0)?;
+                        continue;
+                    }
                     let open = menu.is_open();
                     let action = menu.click(e.event_x, e.event_y);
                     if let Action::Command(symbol) = action {
@@ -448,5 +466,555 @@ pub fn run(
     d.conn.destroy_window(d.win)?.check()?;
     d.conn.flush()?;
     session.finish()?;
+    Ok(())
+}
+
+use crate::control_panel_modern as modern;
+#[derive(Clone, Copy)]
+enum SettingAction {
+    Tab(usize),
+    Refresh,
+    Next,
+    Prev,
+    Apply,
+    Radio,
+    Vol(i32),
+    Key(usize),
+    Save,
+    Defaults,
+    Exit,
+}
+struct Settings {
+    tab: usize,
+    rows: Vec<String>,
+    choices: Vec<(String, String)>,
+    selected: usize,
+    radio: Option<bool>,
+    sound: Option<(&'static str, u32)>,
+    keys: Vec<String>,
+    capture: Option<usize>,
+    status: String,
+}
+impl Settings {
+    fn new(tab: usize) -> Self {
+        let (keys, status) = match modern::load_keys() {
+            Ok(k) => (k, String::new()),
+            Err(e) => (modern::keys_defaults(), e),
+        };
+        let mut s = Self {
+            tab,
+            rows: vec![],
+            choices: vec![],
+            selected: 0,
+            radio: None,
+            sound: None,
+            keys,
+            capture: None,
+            status,
+        };
+        s.refresh();
+        s
+    }
+    fn refresh(&mut self) {
+        self.rows.clear();
+        self.choices.clear();
+        self.radio = None;
+        self.sound = None;
+        match self.tab {
+            0 => {
+                match modern::call(
+                    "nmcli",
+                    &[
+                        "-t",
+                        "-f",
+                        "DEVICE,TYPE,STATE,CONNECTION",
+                        "device",
+                        "status",
+                    ],
+                    2,
+                ) {
+                    Ok(raw) => {
+                        let devices = modern::network_devices(&raw);
+                        self.rows.extend(
+                            devices
+                                .iter()
+                                .take(6)
+                                .map(|v| format!("{}: {} / {} ({})", v[0], v[1], v[2], v[3])),
+                        );
+                        if devices.iter().any(|v| v[1] == "wifi") {
+                            self.radio = modern::call("nmcli", &["radio", "wifi"], 2)
+                                .ok()
+                                .and_then(|s| match s.trim() {
+                                    "enabled" => Some(true),
+                                    "disabled" => Some(false),
+                                    _ => None,
+                                });
+                            self.rows.push(format!(
+                                "Wi-Fi radio: {}",
+                                match self.radio {
+                                    Some(true) => "On",
+                                    Some(false) => "Off",
+                                    None => "Unavailable",
+                                }
+                            ));
+                            self.choices = modern::call(
+                                "nmcli",
+                                &["-t", "-f", "UUID,TYPE,NAME", "connection", "show"],
+                                2,
+                            )
+                            .ok()
+                            .map(|s| modern::profiles(&s))
+                            .unwrap_or_default();
+                            if self.choices.is_empty() {
+                                self.rows.push("No saved Wi-Fi profiles available".into());
+                            }
+                        } else {
+                            self.rows
+                                .push("Wi-Fi hardware not reported; Ethernet may work.".into());
+                        }
+                    }
+                    Err(_) => {
+                        self.rows
+                            .push("NetworkManager unavailable; interfaces only:".into());
+                        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+                            for e in entries.flatten().take(6) {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                let state = std::fs::read_to_string(e.path().join("operstate"))
+                                    .unwrap_or_else(|_| "?".into());
+                                self.rows.push(format!("{name}: {}", state.trim()));
+                            }
+                        }
+                    }
+                }
+            }
+            1 => {
+                if let Ok(raw) = modern::call("xrandr", &["--query"], 2) {
+                    let modes = modern::display_modes(&raw);
+                    self.rows.extend(
+                        modes
+                            .iter()
+                            .filter(|m| m.2)
+                            .take(6)
+                            .map(|m| format!("Current: {} {}", m.0, m.1)),
+                    );
+                    self.choices = modes.into_iter().map(|(o, m, _)| (o, m)).collect();
+                    if self.choices.is_empty() {
+                        self.rows.push("No selectable RandR modes".into());
+                    }
+                } else {
+                    self.rows.push("RandR unavailable".into());
+                }
+            }
+            2 => {
+                for (exe, args) in [
+                    ("pactl", &["get-sink-volume", "@DEFAULT_SINK@"][..]),
+                    ("amixer", &["get", "Master"][..]),
+                ] {
+                    if let Ok(raw) = modern::call(exe, args, 2) {
+                        if let Some(v) = modern::volume(&raw) {
+                            self.sound = Some((exe, v));
+                            break;
+                        }
+                    }
+                }
+                if let Some((exe, v)) = self.sound {
+                    self.rows.push(format!("{} volume: {}%", exe, v));
+                } else {
+                    self.rows.push("No supported default audio mixer".into());
+                }
+            }
+            3 => {
+                self.rows
+                    .push("Click a shortcut, then press its new combination.".into());
+                let map = std::env::var_os("WINUI_LAUNCH_MAP")
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default();
+                let launcher = |action: &str| {
+                    if map.lines().any(|l| l.split('\t').next() == Some(action)) {
+                        "configured"
+                    } else {
+                        "unavailable"
+                    }
+                };
+                self.rows.push(format!(
+                    "Launchers: Terminal {}, Settings {}",
+                    launcher("terminal"),
+                    launcher("settings")
+                ));
+            }
+            _ => self.rows = modern::memory(),
+        }
+        self.selected = self.selected.min(self.choices.len().saturating_sub(1));
+    }
+    fn action(&mut self, a: SettingAction) -> bool {
+        match a {
+            SettingAction::Tab(t) => {
+                self.tab = t;
+                self.selected = 0;
+                self.capture = None;
+                self.status.clear();
+                self.refresh();
+            }
+            SettingAction::Refresh => {
+                self.status.clear();
+                self.refresh();
+            }
+            SettingAction::Next => {
+                self.selected = (self.selected + 1).min(self.choices.len().saturating_sub(1))
+            }
+            SettingAction::Prev => self.selected = self.selected.saturating_sub(1),
+            SettingAction::Apply => {
+                if let Some((id, name)) = self.choices.get(self.selected) {
+                    let result = if self.tab == 0 && self.radio == Some(true) {
+                        modern::call(
+                            "nmcli",
+                            &["--wait", "8", "connection", "up", "uuid", id],
+                            10,
+                        )
+                    } else if self.tab == 1 {
+                        modern::call("xrandr", &["--output", id, "--mode", name], 3)
+                    } else {
+                        Err("Action unavailable".into())
+                    };
+                    self.status = result
+                        .map(|_| "Command completed; refreshed actual status".into())
+                        .unwrap_or_else(|e| e);
+                    self.refresh();
+                }
+            }
+            SettingAction::Radio => {
+                if let Some(on) = self.radio {
+                    self.status = modern::call(
+                        "nmcli",
+                        &["radio", "wifi", if on { "off" } else { "on" }],
+                        3,
+                    )
+                    .map(|_| "Radio request completed".into())
+                    .unwrap_or_else(|e| e);
+                    self.refresh();
+                }
+            }
+            SettingAction::Vol(n) => {
+                if let Some((exe, v)) = self.sound {
+                    let target = format!("{}%", (v as i32 + n).clamp(0, 100));
+                    let args = if exe == "pactl" {
+                        ["set-sink-volume", "@DEFAULT_SINK@", &target]
+                    } else {
+                        ["sset", "Master", &target]
+                    };
+                    self.status = modern::call(exe, &args, 3)
+                        .map(|_| "Volume request completed".into())
+                        .unwrap_or_else(|e| e);
+                    self.refresh();
+                }
+            }
+            SettingAction::Key(i) => {
+                self.capture = Some(i);
+                self.status = "Press new shortcut (Esc cancels)".into();
+            }
+            SettingAction::Defaults => {
+                self.keys = modern::keys_defaults();
+                self.capture = None;
+                self.status = "Defaults selected; Save to apply".into();
+            }
+            SettingAction::Save => {
+                self.status = modern::save_keys(&self.keys)
+                    .map(|_| "Saved; requesting WM reload".into())
+                    .unwrap_or_else(|e| e);
+                self.capture = None;
+            }
+            SettingAction::Exit => return false,
+        }
+        true
+    }
+}
+fn setting_button(
+    d: &Display,
+    buttons: &mut Vec<(Rect, SettingAction)>,
+    x: i16,
+    y: i16,
+    w: u16,
+    label: &str,
+    a: SettingAction,
+) -> Result<()> {
+    let r = Rect { x, y, w, h: 22 };
+    d.draw_rect(r, d.gray, true)?;
+    d.draw_rect(r, d.dark, false)?;
+    d.draw_rect(
+        Rect {
+            x: x + 1,
+            y: y + 1,
+            w: w - 2,
+            h: 1,
+        },
+        d.white,
+        true,
+    )?;
+    d.text(x + 5, y + 15, label, d.black)?;
+    buttons.push((r, a));
+    Ok(())
+}
+fn settings_draw(d: &Display, s: &Settings) -> Result<Vec<(Rect, SettingAction)>> {
+    d.draw_rect(
+        Rect {
+            x: 0,
+            y: 0,
+            w: d.w,
+            h: d.h,
+        },
+        d.gray,
+        true,
+    )?;
+    let mut bs = Vec::new();
+    for (i, t) in ["Network", "Display", "Sound", "Shortcuts", "System"]
+        .iter()
+        .enumerate()
+    {
+        setting_button(
+            d,
+            &mut bs,
+            8 + i as i16 * 101,
+            8,
+            98,
+            t,
+            SettingAction::Tab(i),
+        )?;
+    }
+    d.draw_rect(
+        Rect {
+            x: 8,
+            y: 38,
+            w: 520,
+            h: 246,
+        },
+        d.white,
+        true,
+    )?;
+    d.draw_rect(
+        Rect {
+            x: 8,
+            y: 38,
+            w: 520,
+            h: 246,
+        },
+        d.dark,
+        false,
+    )?;
+    for (i, line) in s.rows.iter().take(8).enumerate() {
+        d.text(16, 56 + i as i16 * 18, line, d.black)?;
+    }
+    if s.tab <= 1 {
+        if let Some((id, name)) = s.choices.get(s.selected) {
+            d.text(
+                16,
+                228,
+                &format!(
+                    "{} / {}: {}",
+                    s.selected + 1,
+                    s.choices.len(),
+                    if s.tab == 0 {
+                        name.clone()
+                    } else {
+                        format!("{id} {name}")
+                    }
+                ),
+                d.black,
+            )?;
+            setting_button(d, &mut bs, 16, 244, 80, "Previous", SettingAction::Prev)?;
+            setting_button(d, &mut bs, 100, 244, 62, "Next", SettingAction::Next)?;
+            if s.tab == 1 || s.radio == Some(true) {
+                setting_button(
+                    d,
+                    &mut bs,
+                    168,
+                    244,
+                    110,
+                    if s.tab == 0 { "Connect" } else { "Apply mode" },
+                    SettingAction::Apply,
+                )?;
+            }
+        }
+        if let Some(on) = s.radio {
+            setting_button(
+                d,
+                &mut bs,
+                314,
+                244,
+                190,
+                if on {
+                    "Turn Wi-Fi off"
+                } else {
+                    "Turn Wi-Fi on"
+                },
+                SettingAction::Radio,
+            )?;
+        }
+    }
+    if s.tab == 2 && s.sound.is_some() {
+        setting_button(
+            d,
+            &mut bs,
+            16,
+            100,
+            100,
+            "Volume -5%",
+            SettingAction::Vol(-5),
+        )?;
+        setting_button(
+            d,
+            &mut bs,
+            120,
+            100,
+            100,
+            "Volume +5%",
+            SettingAction::Vol(5),
+        )?;
+    }
+    if s.tab == 3 {
+        for (i, (name, key)) in modern::DEFAULTS
+            .iter()
+            .zip(&s.keys)
+            .map(|((n, _), k)| (n, k))
+            .enumerate()
+        {
+            setting_button(
+                d,
+                &mut bs,
+                16,
+                90 + i as i16 * 24,
+                300,
+                &format!(
+                    "{name}: {}",
+                    if s.capture == Some(i) {
+                        "<press key>"
+                    } else {
+                        key
+                    }
+                ),
+                SettingAction::Key(i),
+            )?;
+        }
+        setting_button(d, &mut bs, 324, 90, 95, "Defaults", SettingAction::Defaults)?;
+        setting_button(d, &mut bs, 324, 114, 95, "Save", SettingAction::Save)?;
+    }
+    d.text(10, 304, &s.status, d.black)?;
+    setting_button(d, &mut bs, 8, 320, 95, "Refresh", SettingAction::Refresh)?;
+    setting_button(d, &mut bs, 428, 320, 100, "Close", SettingAction::Exit)?;
+    d.conn.flush()?;
+    Ok(bs)
+}
+pub fn modern_window(tab: usize) -> Result<()> {
+    let d = Display::open("Control Panel - Settings", 536, 352, &[])?;
+    let mut s = Settings::new(tab);
+    let mut bs = settings_draw(&d, &s)?;
+    loop {
+        match d.conn.wait_for_event()? {
+            Event::ButtonPress(e) if e.detail == 1 => {
+                if let Some((_, a)) = bs.iter().find(|(r, _)| r.contains(e.event_x, e.event_y)) {
+                    let a = *a;
+                    if !s.action(a) {
+                        break;
+                    }
+                    if matches!(a, SettingAction::Save) && s.status.starts_with("Saved") {
+                        let root = d.conn.get_geometry(d.win)?.reply()?.root;
+                        let atom = d
+                            .conn
+                            .intern_atom(false, b"_WINUI_RELOAD_BINDINGS")?
+                            .reply()?
+                            .atom;
+                        d.conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                root,
+                                atom,
+                                AtomEnum::CARDINAL,
+                                &[e.time],
+                            )?
+                            .check()?;
+                    }
+                }
+            }
+            Event::KeyPress(e) => {
+                let k = d
+                    .conn
+                    .get_keyboard_mapping(e.detail, 1)?
+                    .reply()?
+                    .keysyms
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+                if k == 0xff1b && s.capture.is_none() {
+                    break;
+                }
+                if let Some(i) = s.capture {
+                    if k == 0xff1b && u16::from(e.state) & (1 | 4 | 8 | 64) == 0 {
+                        s.capture = None;
+                        s.status = "Cancelled".into();
+                    } else {
+                        let named = match k {
+                            0xff0d => Some("Return"),
+                            0xff09 => Some("Tab"),
+                            0xff1b => Some("Escape"),
+                            0xff51 => Some("Left"),
+                            0xff52 => Some("Up"),
+                            0xff53 => Some("Right"),
+                            0xff54 => Some("Down"),
+                            0xff50 => Some("Home"),
+                            0xff57 => Some("End"),
+                            0xff55 => Some("PageUp"),
+                            0xff56 => Some("PageDown"),
+                            0xff63 => Some("Insert"),
+                            0xffff => Some("Delete"),
+                            32 => Some("Space"),
+                            _ => None,
+                        };
+                        let kname = if let Some(n) = named {
+                            n.to_string()
+                        } else if (0xffbe..=0xffd5).contains(&k) {
+                            format!("F{}", k - 0xffbe + 1)
+                        } else if char::from_u32(k).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                            char::from_u32(k).unwrap().to_string()
+                        } else {
+                            continue;
+                        };
+                        let masks = u16::from(e.state);
+                        let mut parts = vec![];
+                        for (mask, name) in [(4, "Ctrl"), (8, "Alt"), (1, "Shift"), (64, "Super")] {
+                            if masks & mask != 0 {
+                                parts.push(name);
+                            }
+                        }
+                        parts.push(&kname);
+                        if let Some(key) = modern::key(&parts.join("+")) {
+                            if s.keys
+                                .iter()
+                                .enumerate()
+                                .any(|(j, k)| j != i && modern::key(k).as_ref() == Some(&key))
+                            {
+                                s.status = "Shortcut already in use".into();
+                            } else {
+                                s.keys[i] = key;
+                                s.capture = None;
+                                s.status = "Modified; Save to apply".into();
+                            }
+                        } else {
+                            s.status = "Use at least one modifier".into();
+                        }
+                    }
+                }
+            }
+            Event::ClientMessage(e)
+                if e.type_ == d.wm_protocols && e.data.as_data32()[0] == d.wm_delete =>
+            {
+                break
+            }
+            Event::DestroyNotify(e) if e.window == d.win => return Ok(()),
+            Event::Expose(_) => {}
+            _ => continue,
+        }
+        bs = settings_draw(&d, &s)?;
+    }
+    d.conn.destroy_window(d.win)?.check()?;
+    d.conn.flush()?;
     Ok(())
 }

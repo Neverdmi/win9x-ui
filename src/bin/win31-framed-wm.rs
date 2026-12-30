@@ -1,10 +1,17 @@
 //! Private X11 session host that draws the original USER non-client frame.
+#[path = "../win16_frame_original.rs"]
+mod original;
+#[path = "../wm_hotkeys.rs"]
+mod wm_hotkeys;
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     io::{self, Write},
 };
-use win31_linux::win16_frame::{original, CaptionGlyph, CaptionStyle, FrameRect, FrameTheme};
+use win31_linux::win16_frame::{
+    load_normal_cursor, CaptionGlyph, CaptionStyle, FrameRect, FrameTheme, MonoCursor,
+};
+use wm_hotkeys::{Action, Hotkeys, Launches};
 use x11rb::{
     connection::Connection,
     errors::ReplyError,
@@ -22,6 +29,63 @@ struct Managed {
     y: i32,
     w: u16,
     h: u16,
+    minimized: bool,
+    restore: Option<Geometry>,
+}
+#[derive(Clone, Copy, Debug)]
+struct Geometry {
+    x: i32,
+    y: i32,
+    w: u16,
+    h: u16,
+}
+impl Managed {
+    fn geometry(self) -> Geometry {
+        Geometry {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+    fn set_geometry(&mut self, g: Geometry) {
+        self.x = g.x;
+        self.y = g.y;
+        self.w = g.w;
+        self.h = g.h;
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct Hit {
+    caption: Option<FrameRect>,
+    sys: Option<FrameRect>,
+    min: Option<FrameRect>,
+    max: Option<FrameRect>,
+}
+#[derive(Clone, Copy, Default)]
+struct Edges {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+impl Edges {
+    fn has(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+}
+#[derive(Clone, Copy)]
+enum DragKind {
+    Move,
+    Resize(Edges),
+}
+#[derive(Clone, Copy)]
+struct Drag {
+    client: u32,
+    x: i16,
+    y: i16,
+    old: Geometry,
+    kind: DragKind,
 }
 struct Atoms {
     protocols: u32,
@@ -29,6 +93,12 @@ struct Atoms {
     state: u32,
     clients: u32,
     active: u32,
+    net_state: u32,
+    hidden: u32,
+    max_h: u32,
+    max_v: u32,
+    change_state: u32,
+    reload: u32,
 }
 struct Host {
     c: RustConnection,
@@ -49,9 +119,13 @@ struct Host {
     order: Vec<u32>,
     active: Option<u32>,
     atoms: Atoms,
-    drag: Option<(u32, i16, i16, i32, i32)>,
+    drag: Option<Drag>,
     last_sys: Option<(u32, u32)>,
-    hit: BTreeMap<u32, (Option<FrameRect>, Option<FrameRect>)>,
+    last_title: Option<(u32, u32, i16, i16)>,
+    hit: BTreeMap<u32, Hit>,
+    launches: Launches,
+    hotkeys: Hotkeys,
+    display: String,
 }
 fn tolerant(r: Result<(), ReplyError>) -> R<bool> {
     match r {
@@ -63,6 +137,74 @@ fn tolerant(r: Result<(), ReplyError>) -> R<bool> {
         }
         Err(e) => Err(e.into()),
     }
+}
+fn install_cursor(c: &RustConnection, root: u32, cursor: &MonoCursor) -> R<()> {
+    let source = c.generate_id()?;
+    let mask = c.generate_id()?;
+    let gc = c.generate_id()?;
+    let id = c.generate_id()?;
+    c.create_pixmap(1, source, root, cursor.width, cursor.height)?
+        .check()?;
+    c.create_pixmap(1, mask, root, cursor.width, cursor.height)?
+        .check()?;
+    c.create_gc(
+        gc,
+        source,
+        &CreateGCAux::new().foreground(0).graphics_exposures(0),
+    )?
+    .check()?;
+    let area = Rectangle {
+        x: 0,
+        y: 0,
+        width: cursor.width,
+        height: cursor.height,
+    };
+    c.poly_fill_rectangle(source, gc, &[area])?.check()?;
+    c.poly_fill_rectangle(mask, gc, &[area])?.check()?;
+    c.change_gc(gc, &ChangeGCAux::new().foreground(1))?
+        .check()?;
+    let mut black = Vec::new();
+    let mut opaque = Vec::new();
+    for (i, value) in cursor.pixels.iter().enumerate() {
+        let Some(dark) = value else { continue };
+        let pt = Point {
+            x: (i % usize::from(cursor.width)) as i16,
+            y: (i / usize::from(cursor.width)) as i16,
+        };
+        opaque.push(pt);
+        if *dark {
+            black.push(pt);
+        }
+    }
+    if !black.is_empty() {
+        c.poly_point(CoordMode::ORIGIN, source, gc, &black)?
+            .check()?;
+    }
+    c.poly_point(CoordMode::ORIGIN, mask, gc, &opaque)?
+        .check()?;
+    c.create_cursor(
+        id,
+        source,
+        mask,
+        0,
+        0,
+        0,
+        65535,
+        65535,
+        65535,
+        cursor.hot_x,
+        cursor.hot_y,
+    )?
+    .check()?;
+    c.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(id))?
+        .check()?;
+    c.free_gc(gc)?.check()?;
+    c.free_pixmap(source)?.check()?;
+    c.free_pixmap(mask)?.check()?;
+    // The root window and its descendants retain the cursor reference.
+    c.free_cursor(id)?.check()?;
+    c.flush()?;
+    Ok(())
 }
 impl Host {
     fn connect(display: &str, config: &str, rc: &str) -> R<Self> {
@@ -82,10 +224,15 @@ impl Host {
         }
         c.change_window_attributes(
             root,
-            &ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY),
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::SUBSTRUCTURE_REDIRECT
+                    | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::PROPERTY_CHANGE
+                    | EventMask::KEY_PRESS,
+            ),
         )?
         .check()?;
+        install_cursor(&c, root, &load_normal_cursor(rc)?)?;
         let font = c.generate_id()?;
         c.open_font(font, b"fixed")?.check()?;
         let fm = c.query_font(font)?.reply()?;
@@ -107,12 +254,14 @@ impl Host {
             state: atom(b"WM_STATE")?,
             clients: atom(b"_NET_CLIENT_LIST")?,
             active: atom(b"_NET_ACTIVE_WINDOW")?,
+            net_state: atom(b"_NET_WM_STATE")?,
+            hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            max_h: atom(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            max_v: atom(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+            change_state: atom(b"WM_CHANGE_STATE")?,
+            reload: atom(b"_WINUI_RELOAD_BINDINGS")?,
         };
-        let style = CaptionStyle {
-            minimize_button: false,
-            maximize_button: false,
-            ..Default::default()
-        };
+        let style = CaptionStyle::default();
         let metric = original::render(&theme, 128, 96, "", (font_w, font_h), style, true, &[])?;
         let cr = metric.client_rect;
         let (left, top, right, bottom) = (cr.left, cr.top, 128 - cr.right, 96 - cr.bottom);
@@ -148,8 +297,16 @@ impl Host {
             atoms,
             drag: None,
             last_sys: None,
+            last_title: None,
             hit: BTreeMap::new(),
+            launches: Launches::from_env().unwrap_or_else(|e| {
+                eprintln!("launch map ignored: {e}");
+                Launches::default()
+            }),
+            hotkeys: Hotkeys::default(),
+            display: display.to_string(),
         };
+        host.reload_bindings();
         // Original configured background color, not a baked theme asset.
         let desktop = host.theme.colors[1];
         let rgb = ((desktop & 255) << 16) | (desktop & 0xff00) | ((desktop >> 16) & 255);
@@ -233,9 +390,11 @@ impl Host {
         };
         let (fw, fh) = self.dimensions(m.w, m.h);
         let title = self.title(client);
+        if m.minimized {
+            return Ok(());
+        }
         let style = CaptionStyle {
-            minimize_button: false,
-            maximize_button: false,
+            maximized: m.restore.is_some(),
             ..Default::default()
         };
         let img = original::render(
@@ -258,12 +417,16 @@ impl Host {
         {
             return Err("original client rectangle mismatch".into());
         }
-        let sys = img
-            .glyphs
-            .iter()
-            .find(|g| g.kind == CaptionGlyph::SystemMenu)
-            .map(|g| g.rect);
-        self.hit.insert(client, (img.caption_rect, sys));
+        let glyph = |kind| img.glyphs.iter().find(|g| g.kind == kind).map(|g| g.rect);
+        self.hit.insert(
+            client,
+            Hit {
+                caption: img.caption_rect,
+                sys: glyph(CaptionGlyph::SystemMenu),
+                min: glyph(CaptionGlyph::Minimize),
+                max: glyph(CaptionGlyph::Maximize).or_else(|| glyph(CaptionGlyph::Restore)),
+            },
+        );
         // Raster only the original non-client pixels. The native X11 child
         // owns its client area and is never painted over by the host.
         let mut runs = BTreeMap::<u32, Vec<Rectangle>>::new();
@@ -360,7 +523,7 @@ impl Host {
     }
     fn adopt(&mut self, w: u32) -> R<()> {
         if self.known.contains_key(&w) {
-            self.c.map_window(w)?.check()?;
+            self.activate(w, true)?;
             return Ok(());
         }
         let attrs = match self.c.get_window_attributes(w)?.reply() {
@@ -376,7 +539,7 @@ impl Host {
         if g.width > 4000 || g.height > 4000 {
             return Err("client geometry exceeds bounded original renderer".into());
         }
-        let cw = g.width.max(32);
+        let cw = g.width.max(80);
         let ch = g.height.max(32);
         let (fw, fh) = self.dimensions(cw, ch);
         let frame = self.c.generate_id()?;
@@ -433,18 +596,12 @@ impl Host {
             y,
             w: cw,
             h: ch,
+            minimized: false,
+            restore: None,
         };
         self.known.insert(w, m);
         self.order.push(w);
-        self.c
-            .change_property32(
-                PropMode::REPLACE,
-                w,
-                self.atoms.state,
-                self.atoms.state,
-                &[1, 0],
-            )?
-            .check()?;
+        self.window_state(m)?;
         self.c.map_window(w)?.check()?;
         self.c.map_window(frame)?.check()?;
         self.notify(m)?;
@@ -453,9 +610,16 @@ impl Host {
         self.publish()
     }
     fn activate(&mut self, w: u32, raise: bool) -> R<()> {
-        let Some(m) = self.known.get(&w).copied() else {
+        let Some(mut m) = self.known.get(&w).copied() else {
             return Ok(());
         };
+        if m.minimized {
+            m.minimized = false;
+            tolerant(self.c.map_window(m.client)?.check())?;
+            tolerant(self.c.map_window(m.frame)?.check())?;
+            self.known.insert(w, m);
+            self.window_state(m)?;
+        }
         if raise {
             tolerant(
                 self.c
@@ -512,14 +676,16 @@ impl Host {
         tolerant(self.c.destroy_window(m.frame)?.check())?;
         if self.active == Some(w) {
             self.active = None;
-            if let Some(&v) = self.order.last() {
-                self.activate(v, true)?;
-            }
+            self.activate_visible()?;
         }
         self.publish()
     }
     fn configure(&mut self, e: ConfigureRequestEvent) -> R<()> {
         if let Some(mut m) = self.known.get(&e.window).copied() {
+            if m.restore.is_some() {
+                self.notify(m)?;
+                return Ok(());
+            }
             if e.value_mask.contains(ConfigWindow::X) {
                 m.x = i32::from(e.x) - self.left;
             }
@@ -527,40 +693,16 @@ impl Host {
                 m.y = i32::from(e.y) - self.top;
             }
             if e.value_mask.contains(ConfigWindow::WIDTH) {
-                m.w = e.width.clamp(32, 4000);
+                m.w = e.width.clamp(80, 4000);
             }
             if e.value_mask.contains(ConfigWindow::HEIGHT) {
                 m.h = e.height.clamp(32, 4000);
             }
-            m.x = m.x.clamp(-15000, 15000);
-            m.y = m.y.clamp(-15000, 15000);
-            let (fw, fh) = self.dimensions(m.w, m.h);
-            let aux = ConfigureWindowAux::new()
-                .x(m.x)
-                .y(m.y)
-                .width(u32::from(fw))
-                .height(u32::from(fh));
-            let aux = if e.value_mask.contains(ConfigWindow::STACK_MODE) {
-                aux.stack_mode(e.stack_mode)
-            } else {
-                aux
-            };
-            tolerant(self.c.configure_window(m.frame, &aux)?.check())?;
-            tolerant(
-                self.c
-                    .configure_window(
-                        m.client,
-                        &ConfigureWindowAux::new()
-                            .x(self.left)
-                            .y(self.top)
-                            .width(u32::from(m.w))
-                            .height(u32::from(m.h)),
-                    )?
-                    .check(),
-            )?;
-            self.known.insert(m.client, m);
-            self.notify(m)?;
-            self.draw(m.client)?;
+            let stack = e
+                .value_mask
+                .contains(ConfigWindow::STACK_MODE)
+                .then_some(e.stack_mode);
+            self.apply_geometry(m, stack)?;
         } else {
             tolerant(
                 self.c
@@ -570,6 +712,368 @@ impl Host {
         }
         Ok(())
     }
+    fn window_state(&self, m: Managed) -> R<()> {
+        let state = if m.minimized { 3 } else { 1 };
+        tolerant(
+            self.c
+                .change_property32(
+                    PropMode::REPLACE,
+                    m.client,
+                    self.atoms.state,
+                    self.atoms.state,
+                    &[state, 0],
+                )?
+                .check(),
+        )?;
+        let mut bits = Vec::new();
+        if m.minimized {
+            bits.push(self.atoms.hidden);
+        }
+        if m.restore.is_some() {
+            bits.extend([self.atoms.max_h, self.atoms.max_v]);
+        }
+        tolerant(
+            self.c
+                .change_property32(
+                    PropMode::REPLACE,
+                    m.client,
+                    self.atoms.net_state,
+                    AtomEnum::ATOM,
+                    &bits,
+                )?
+                .check(),
+        )?;
+        Ok(())
+    }
+    fn apply_geometry(&mut self, mut m: Managed, stack: Option<StackMode>) -> R<()> {
+        m.x = m.x.clamp(-15000, 15000);
+        m.y = m.y.clamp(-15000, 15000);
+        m.w = m.w.clamp(80, 4000);
+        m.h = m.h.clamp(32, 4000);
+        let (fw, fh) = self.dimensions(m.w, m.h);
+        let mut aux = ConfigureWindowAux::new()
+            .x(m.x)
+            .y(m.y)
+            .width(u32::from(fw))
+            .height(u32::from(fh));
+        if let Some(mode) = stack {
+            aux = aux.stack_mode(mode);
+        }
+        if !tolerant(self.c.configure_window(m.frame, &aux)?.check())? {
+            return Ok(());
+        }
+        if !tolerant(
+            self.c
+                .configure_window(
+                    m.client,
+                    &ConfigureWindowAux::new()
+                        .x(self.left)
+                        .y(self.top)
+                        .width(u32::from(m.w))
+                        .height(u32::from(m.h)),
+                )?
+                .check(),
+        )? {
+            return Ok(());
+        }
+        self.known.insert(m.client, m);
+        self.notify(m)?;
+        self.window_state(m)?;
+        self.draw(m.client)?;
+        Ok(())
+    }
+    fn activate_visible(&mut self) -> R<()> {
+        if let Some(w) = self
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .find(|w| self.known.get(w).is_some_and(|m| !m.minimized))
+        {
+            self.activate(w, true)?;
+        } else {
+            self.active = None;
+            tolerant(
+                self.c
+                    .set_input_focus(InputFocus::PARENT, self.root, CURRENT_TIME)?
+                    .check(),
+            )?;
+            self.publish()?;
+        }
+        Ok(())
+    }
+    fn minimize(&mut self, w: u32) -> R<()> {
+        let Some(mut m) = self.known.get(&w).copied() else {
+            return Ok(());
+        };
+        if m.minimized {
+            return Ok(());
+        }
+        m.minimized = true;
+        self.known.insert(w, m);
+        if self.drag.is_some_and(|d| d.client == w) {
+            self.drag = None;
+        }
+        self.window_state(m)?;
+        // Hide only the frame. The client remains mapped under it, retaining
+        // server resources and avoiding a false client withdrawal.
+        tolerant(self.c.unmap_window(m.frame)?.check())?;
+        if self.active == Some(w) {
+            self.active = None;
+            self.activate_visible()?;
+        }
+        self.publish()
+    }
+    fn maximize(&mut self, w: u32, on: Option<bool>) -> R<()> {
+        let Some(mut m) = self.known.get(&w).copied() else {
+            return Ok(());
+        };
+        let current = m.restore.is_some();
+        let want = on.unwrap_or(!current);
+        if want == current {
+            return Ok(());
+        }
+        if want {
+            let g = self.c.get_geometry(self.root)?.reply()?;
+            let vw = (i32::from(g.width) - self.left - self.right).clamp(80, 4000) as u16;
+            let vh = (i32::from(g.height) - self.top - self.bottom).clamp(32, 4000) as u16;
+            m.restore = Some(m.geometry());
+            m.x = 0;
+            m.y = 0;
+            m.w = vw;
+            m.h = vh;
+        } else if let Some(saved) = m.restore.take() {
+            m.set_geometry(saved);
+        }
+        self.drag = None;
+        self.apply_geometry(m, Some(StackMode::ABOVE))
+    }
+    fn cycle(&mut self) -> R<()> {
+        if self.order.is_empty() {
+            return Ok(());
+        }
+        let i = self
+            .active
+            .and_then(|w| self.order.iter().position(|&x| x == w));
+        let w = if let Some(i) = i {
+            self.order[(i + 1) % self.order.len()]
+        } else {
+            *self.order.last().unwrap()
+        };
+        self.activate(w, true)
+    }
+    fn reload_bindings(&mut self) {
+        self.hotkeys = Hotkeys::load(&self.c, self.root, &self.launches).unwrap_or_else(|e| {
+            eprintln!("window shortcuts unavailable: {e}");
+            Hotkeys::default()
+        });
+    }
+    fn handle_action(&mut self, a: Action, time: u32) -> R<()> {
+        match a {
+            Action::Cycle => self.cycle()?,
+            Action::Close => {
+                if let Some(w) = self.active {
+                    self.cooperative_close(w, time)?;
+                }
+            }
+            Action::Maximize => {
+                if let Some(w) = self.active {
+                    self.maximize(w, None)?;
+                }
+            }
+            Action::Minimize => {
+                if let Some(w) = self.active {
+                    self.minimize(w)?;
+                }
+            }
+            Action::Terminal | Action::Settings => {
+                if let Err(e) = self.launches.launch(a, &self.display) {
+                    eprintln!("native shortcut launch failed: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+    fn resize_edges(&self, m: Managed, x: i16, y: i16) -> Edges {
+        let (fw, fh) = self.dimensions(m.w, m.h);
+        let x = i32::from(x);
+        let y = i32::from(y);
+        let fw = i32::from(fw);
+        let fh = i32::from(fh);
+        let mut e = Edges {
+            left: x < self.left,
+            right: x >= fw - self.right,
+            top: y < self.bottom,
+            bottom: y >= fh - self.bottom,
+        };
+        let (sx, sy) = self.theme.button_size();
+        let cx = i32::try_from(sx).unwrap_or(18) + self.left;
+        let cy = i32::try_from(sy).unwrap_or(16) + self.bottom;
+        if e.left || e.right {
+            if y < cy {
+                e.top = true;
+            } else if y >= fh - cy {
+                e.bottom = true;
+            }
+        }
+        if e.top || e.bottom {
+            if x < cx {
+                e.left = true;
+            } else if x >= fw - cx {
+                e.right = true;
+            }
+        }
+        e
+    }
+    fn pointer_press(&mut self, e: ButtonPressEvent) -> R<()> {
+        let Some(w) = self.client(e.event) else {
+            return Ok(());
+        };
+        self.activate(w, true)?;
+        let hit = self.hit.get(&w).copied().unwrap_or_default();
+        let inside = |r: FrameRect| {
+            i32::from(e.event_x) >= r.left
+                && i32::from(e.event_x) < r.right
+                && i32::from(e.event_y) >= r.top
+                && i32::from(e.event_y) < r.bottom
+        };
+        if hit.min.is_some_and(inside) {
+            self.minimize(w)?;
+            self.last_title = None;
+            return Ok(());
+        }
+        if hit.max.is_some_and(inside) {
+            self.maximize(w, None)?;
+            self.last_title = None;
+            return Ok(());
+        }
+        if hit.sys.is_some_and(inside) {
+            if self
+                .last_sys
+                .is_some_and(|(id, t)| id == w && e.time.wrapping_sub(t) < 500)
+            {
+                self.cooperative_close(w, e.time)?;
+                self.last_sys = None;
+            } else {
+                self.last_sys = Some((w, e.time));
+            }
+            return Ok(());
+        }
+        let Some(m) = self.known.get(&w).copied() else {
+            return Ok(());
+        };
+        if hit.caption.is_some_and(inside) {
+            if self.last_title.is_some_and(|(id, t, x, y)| {
+                id == w
+                    && e.time.wrapping_sub(t) < 500
+                    && (i32::from(x) - i32::from(e.root_x)).abs() <= 4
+                    && (i32::from(y) - i32::from(e.root_y)).abs() <= 4
+            }) {
+                self.last_title = None;
+                self.maximize(w, None)?;
+                return Ok(());
+            }
+            self.last_title = Some((w, e.time, e.root_x, e.root_y));
+            if m.restore.is_none() {
+                self.drag = Some(Drag {
+                    client: w,
+                    x: e.root_x,
+                    y: e.root_y,
+                    old: m.geometry(),
+                    kind: DragKind::Move,
+                });
+            }
+        } else if m.restore.is_none() {
+            let edges = self.resize_edges(m, e.event_x, e.event_y);
+            if edges.has() {
+                self.last_title = None;
+                self.drag = Some(Drag {
+                    client: w,
+                    x: e.root_x,
+                    y: e.root_y,
+                    old: m.geometry(),
+                    kind: DragKind::Resize(edges),
+                });
+            }
+        }
+        Ok(())
+    }
+    fn pointer_motion(&mut self, e: MotionNotifyEvent) -> R<()> {
+        let Some(d) = self.drag else { return Ok(()) };
+        let Some(mut m) = self.known.get(&d.client).copied() else {
+            return Ok(());
+        };
+        if m.minimized || m.restore.is_some() {
+            return Ok(());
+        }
+        let dx = i32::from(e.root_x) - i32::from(d.x);
+        let dy = i32::from(e.root_y) - i32::from(d.y);
+        if dx.abs() > 4 || dy.abs() > 4 {
+            self.last_title = None;
+        }
+        let g = d.old;
+        match d.kind {
+            DragKind::Move => {
+                m.x = (g.x + dx).clamp(-15000, 15000);
+                m.y = (g.y + dy).clamp(-15000, 15000);
+                tolerant(
+                    self.c
+                        .configure_window(m.frame, &ConfigureWindowAux::new().x(m.x).y(m.y))?
+                        .check(),
+                )?;
+                self.known.insert(m.client, m);
+                self.notify(m)?;
+            }
+            DragKind::Resize(edges) => {
+                let mut new = g;
+                if edges.left {
+                    let w = (i32::from(g.w) - dx).clamp(80, 4000);
+                    new.x = g.x + i32::from(g.w) - w;
+                    new.w = w as u16;
+                } else if edges.right {
+                    new.w = (i32::from(g.w) + dx).clamp(80, 4000) as u16;
+                }
+                if edges.top {
+                    let h = (i32::from(g.h) - dy).clamp(32, 4000);
+                    new.y = g.y + i32::from(g.h) - h;
+                    new.h = h as u16;
+                } else if edges.bottom {
+                    new.h = (i32::from(g.h) + dy).clamp(32, 4000) as u16;
+                }
+                m.set_geometry(new);
+                self.apply_geometry(m, None)?;
+            }
+        }
+        Ok(())
+    }
+    fn net_state_request(&mut self, e: ClientMessageEvent) -> R<()> {
+        let Some(m) = self.known.get(&e.window).copied() else {
+            return Ok(());
+        };
+        let data = e.data.as_data32();
+        let wants = |current: bool| match data[0] {
+            0 => Some(false),
+            1 => Some(true),
+            2 => Some(!current),
+            _ => None,
+        };
+        if data[1..3].contains(&self.atoms.hidden) {
+            if let Some(on) = wants(m.minimized) {
+                if on {
+                    self.minimize(m.client)?;
+                } else {
+                    self.activate(m.client, true)?;
+                }
+            }
+        }
+        if data[1..3].contains(&self.atoms.max_h) || data[1..3].contains(&self.atoms.max_v) {
+            if let Some(on) = wants(m.restore.is_some()) {
+                self.maximize(m.client, Some(on))?;
+            }
+        }
+        Ok(())
+    }
+
     fn cooperative_close(&self, w: u32, time: u32) -> R<()> {
         let p = self
             .c
@@ -599,7 +1103,7 @@ impl Host {
             match self.c.wait_for_event()? {
                 Event::MapRequest(e) if e.parent == self.root => self.adopt(e.window)?,
                 Event::MapRequest(e) if self.known.contains_key(&e.window) => {
-                    tolerant(self.c.map_window(e.window)?.check())?;
+                    self.activate(e.window, true)?;
                 }
                 Event::ConfigureRequest(e) => self.configure(e)?,
                 Event::Expose(e) if e.count == 0 => {
@@ -614,47 +1118,20 @@ impl Host {
                     let w = self.client(e.event).unwrap_or(e.event);
                     self.activate(w, false)?;
                 }
-                Event::ButtonPress(e) if e.detail == 1 => {
-                    if let Some(w) = self.client(e.event) {
-                        self.activate(w, true)?;
-                        let (cap, sys) = self.hit.get(&w).copied().unwrap_or((None, None));
-                        let inside = |r: FrameRect| {
-                            i32::from(e.event_x) >= r.left
-                                && i32::from(e.event_x) < r.right
-                                && i32::from(e.event_y) >= r.top
-                                && i32::from(e.event_y) < r.bottom
-                        };
-                        let sys = sys.is_some_and(inside);
-                        if sys || cap.is_some_and(inside) {
-                            if sys {
-                                if self
-                                    .last_sys
-                                    .is_some_and(|(id, t)| id == w && e.time.wrapping_sub(t) < 500)
-                                {
-                                    self.cooperative_close(w, e.time)?;
-                                    self.last_sys = None;
-                                } else {
-                                    self.last_sys = Some((w, e.time));
-                                }
-                            } else if let Some(m) = self.known.get(&w) {
-                                self.drag = Some((w, e.root_x, e.root_y, m.x, m.y));
-                            }
-                        }
-                    }
-                }
+                Event::ButtonPress(e) if e.detail == 1 => self.pointer_press(e)?,
                 Event::ButtonRelease(_) => self.drag = None,
-                Event::MotionNotify(e) => {
-                    if let Some((w, x, y, ox, oy)) = self.drag {
-                        if let Some(m) = self.known.get_mut(&w) {
-                            m.x = (ox + i32::from(e.root_x) - i32::from(x)).clamp(-15000, 15000);
-                            m.y = (oy + i32::from(e.root_y) - i32::from(y)).clamp(-15000, 15000);
-                            self.c.configure_window(
-                                m.frame,
-                                &ConfigureWindowAux::new().x(m.x).y(m.y),
-                            )?;
-                        }
+                Event::MotionNotify(e) => self.pointer_motion(e)?,
+                Event::KeyPress(e) => {
+                    if let Some(action) = self.hotkeys.action(e.detail, u16::from(e.state)) {
+                        self.handle_action(action, e.time)?;
                     }
                 }
+                Event::PropertyNotify(e)
+                    if e.window == self.root && e.atom == self.atoms.reload =>
+                {
+                    self.reload_bindings()
+                }
+                Event::MappingNotify(_) => self.reload_bindings(),
                 Event::UnmapNotify(e)
                     if self
                         .known
@@ -668,6 +1145,16 @@ impl Host {
                 }
                 Event::ClientMessage(e) if e.type_ == self.atoms.active && e.format == 32 => {
                     self.activate(e.window, true)?
+                }
+                Event::ClientMessage(e)
+                    if e.type_ == self.atoms.change_state
+                        && e.format == 32
+                        && e.data.as_data32()[0] == 3 =>
+                {
+                    self.minimize(e.window)?
+                }
+                Event::ClientMessage(e) if e.type_ == self.atoms.net_state && e.format == 32 => {
+                    self.net_state_request(e)?
                 }
                 _ => {}
             }

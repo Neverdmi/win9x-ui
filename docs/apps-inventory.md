@@ -25,7 +25,7 @@ feature parity. Original sources/bitmaps/linked objects are external.
 | Paintbrush | pbrush-native | original 24 shape/stroke/tool routines, drawing, fill, undo and new BMP export |
 | Recorder | recorder-native | original lifecycle, record/play fixed in-process fixture colors; no OS hooks/replay |
 | SysEdit | sysedit-native | original edit/find logic on scratch text; no real system configuration |
-| Terminal | terminal-native | original ANSI terminal parsing, rendering and local transcript; no modem/serial/network |
+| Terminal | terminal-native | original ANSI terminal parsing, interactive local Bash through a Linux PTY; no modem/serial/network transport |
 | Windows Tutorial | tutor-native | original Contents/Instructions handlers and local reference topics; no external demo automation |
 | Write | write-native | original search and replacement, bounded WRI character-stream reader and plain-text export |
 | Minesweeper | winmine-native | original gameplay core, board levels and actual bitmap sprites; audio omitted |

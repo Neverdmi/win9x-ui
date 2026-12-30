@@ -314,7 +314,7 @@ impl Calendar {
             TABLE = dd.as_mut_ptr();
             vcddUsed = dd.len() as i32;
             vd3Sel = self.selected;
-            vd3Cur = self.today;
+            vd3Cur = self.today();
             vd3To = self.selected;
             vwDaySticky = self.sticky;
             vcxWnd2B = width;

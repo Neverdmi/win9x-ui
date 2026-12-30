@@ -67,8 +67,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix="winui-test-") as tmp:
         t = Path(tmp)
         session = t / "session"
-        env = dict(os.environ, WINUI_ROOT=str(repo), WINUI_BUILD_DIR=str(build),
-                   WINUI_SESSION_DIR=str(session))
+        env = dict(os.environ, WINUI_ROOT=str(repo), WINUI_SESSION_DIR=str(session))
+        env.pop("WINUI_BUILD_DIR", None)
+        env.pop("WINUI_BIN_DIR", None)
+        if (build/"win31-framed-wm").is_file():
+            # Normal Cargo layout: verify the launcher detects its real
+            # executable directory without any path overrides.
+            assert exe.parent == build
+        else:
+            # The older integrated builder put programs in build/bin.
+            env["WINUI_BUILD_DIR"]=str(build)
         # A fake startx is used only to verify the handoff; real Xorg needs a VT.
         mock = t / "startx"
         mock.write_text('#!/bin/sh\nprintf "STARTX=%s\\n" "$@"\n')

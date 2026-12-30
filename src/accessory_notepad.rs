@@ -560,11 +560,11 @@ pub fn save_new(path: &Path, data: &[u8]) -> Result<()> {
 
 pub fn run_x11(
     mut session: Session,
-    menu: crate::resource::Menu,
+    menu: win31_linux::resource::Menu,
     output: Option<&Path>,
     smoke: bool,
 ) -> Result<()> {
-    use crate::model::{Action, State, BAR_H};
+    use win31_linux::model::{Action, State, BAR_H};
     use x11rb::{
         connection::Connection,
         protocol::{xproto::*, Event},

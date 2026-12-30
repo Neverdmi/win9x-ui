@@ -1,5 +1,5 @@
-//! Scratch terminal host for unchanged original MODEMINP.C functions.
-//! No serial, modem, subprocess, socket, or transfer capabilities.
+//! Terminal screen host for original MODEMINP.C functions.
+//! The X11 frontend owns the local PTY; this module handles display bytes only.
 #![allow(non_snake_case, non_upper_case_globals)]
 use std::ptr;
 pub const COLS: usize = 80;

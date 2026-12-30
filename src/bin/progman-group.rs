@@ -1,9 +1,11 @@
 //! Local X11 view of a Program Manager group. The original functions determine
 //! positions, hit testing, selection order, and invalidation.
-use std::{collections::BTreeMap, error::Error};
-use win31_linux::progman_group::{
+#[path = "../progman_group.rs"]
+mod progman_group;
+use progman_group::{
     self as pm, GroupFile, GroupFileItem, GroupLayout, IconImage, Metrics, Point, Rect,
 };
+use std::{collections::BTreeMap, error::Error};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;

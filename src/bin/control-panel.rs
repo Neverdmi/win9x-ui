@@ -1,5 +1,7 @@
 #[path = "../control_panel_abi.rs"]
 mod control_panel_abi;
+#[path = "../control_panel_modern.rs"]
+mod control_panel_modern;
 #[path = "../control_panel_resource.rs"]
 mod control_panel_resource;
 #[path = "../control_panel_x11.rs"]
@@ -8,6 +10,9 @@ use std::{error::Error, path::Path};
 use win31_linux::{abi::Defines, model::State, resource::read_menu};
 fn main() -> Result<(), Box<dyn Error>> {
     let a = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if a.len() == 1 && a[0] == "--settings" {
+        return control_panel_x11::modern_window(0);
+    }
     if a.len() < 2 || a.len() > 3 {
         return Err(
             "usage: control-panel WIN31_SOURCE_ROOT --proof|--smoke|--x11 [KEYBOARD_NATIVE_ELF]"

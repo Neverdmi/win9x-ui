@@ -307,14 +307,13 @@ where
     d.close()
 }
 
-#[cfg(feature = "original-chooser")]
 pub fn run_chooser(
     dialog: crate::dialog::Dialog,
     defs: Defines,
-    ids: crate::chooser_abi::ChooserIds,
+    ids: crate::chooser_types::ChooserIds,
     smoke: bool,
+    state: impl Fn(&[u16]) -> crate::chooser_types::Snapshot,
 ) -> R<()> {
-    use crate::chooser_abi::exercise;
     use crate::model::label as display_label;
     let bounds = |r: &crate::dialog::DluRect| Rect {
         x: r.x * 2,
@@ -327,18 +326,13 @@ pub fn run_chooser(
         Some((dialog.rect.w * 2, dialog.rect.h * 2)),
     )?;
     let mut commands = Vec::new();
-    let state = |commands: &[u16]| {
-        exercise(ids, ids.type_item, true, 0, commands)
-            .pop()
-            .unwrap()
-    };
     let mut s = state(&commands);
     let id = |c: &crate::dialog::Control| defs.resolve(&c.id).or_else(|| c.id.parse::<u16>().ok());
-    let enabled = |c: &crate::dialog::Control, s: &crate::chooser_abi::Snapshot| {
+    let enabled = |c: &crate::dialog::Control, s: &crate::chooser_types::Snapshot| {
         let k = id(c);
         (k != Some(ids.group) || s.group_enabled) && (k != Some(ids.item) || s.item_enabled)
     };
-    let draw = |d: &Display, s: &crate::chooser_abi::Snapshot| -> R<()> {
+    let draw = |d: &Display, s: &crate::chooser_types::Snapshot| -> R<()> {
         d.fill(
             Rect {
                 x: 0,

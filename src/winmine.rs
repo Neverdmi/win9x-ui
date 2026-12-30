@@ -1,16 +1,16 @@
 //! Original Minesweeper core adapter with runtime original bitmap resources.
 //! All game-state transitions execute the original linked RTNS.C routines.
 #![allow(non_snake_case, non_upper_case_globals)]
-use crate::{
-    model::{Action, State, BAR_H},
-    resource::read_menu,
-    winmine_bitmap::{upload, Bitmap},
-};
 use std::{
     error::Error,
     path::Path,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use win31_linux::{
+    model::{Action, State, BAR_H},
+    resource::read_menu,
+    winmine_bitmap::{upload, Bitmap},
 };
 use x11rb::{
     connection::Connection,
@@ -170,9 +170,6 @@ impl Game {
     }
     pub fn level(&self) -> Level {
         self.level
-    }
-    pub fn mark_mode(&self) -> bool {
-        unsafe { Preferences.mark != 0 }
     }
     pub fn toggle_marks(&mut self) {
         unsafe {

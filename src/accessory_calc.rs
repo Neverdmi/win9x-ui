@@ -151,7 +151,7 @@ impl Resources {
         {
             return Err("incomplete original Calculator string table".into());
         }
-        let dialog = crate::dialog::read_dialog(dlg, "SC")?;
+        let dialog = win31_linux::dialog::read_dialog(dlg, "SC")?;
         let w = dialog.rect.w.checked_mul(2).ok_or("dialog width")?;
         if !(240..=800).contains(&w) {
             return Err("unexpected Calculator dialog dimensions".into());
@@ -506,7 +506,9 @@ pub fn proof(res: Resources) -> Result<()> {
     assert_eq!(err.error, Some(0));
     assert!(!err.display.is_empty());
     assert!(s.press(81)?.error.is_none());
-    close(run_keys(&mut s, &[55, 114, 81, 113])?.value, 7.);
+    let recalled = run_keys(&mut s, &[55, 114, 81, 113])?;
+    close(recalled.value, 7.);
+    close(recalled.memory, 7.);
     s.press(305)?;
     assert!(s.is_scientific());
     assert_eq!(s.keys().len(), 58);
@@ -520,11 +522,11 @@ pub fn proof(res: Resources) -> Result<()> {
 
 pub fn run_x11(
     mut session: Session,
-    menu: crate::resource::Menu,
-    dialog: crate::dialog::Dialog,
+    menu: win31_linux::resource::Menu,
+    dialog: win31_linux::dialog::Dialog,
     smoke: bool,
 ) -> Result<()> {
-    use crate::model::{Action, State, BAR_H};
+    use win31_linux::model::{Action, State, BAR_H};
     use x11rb::{
         connection::Connection,
         protocol::{xproto::*, Event},

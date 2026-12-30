@@ -6,7 +6,8 @@ default-run = "win31-linux"
 description = "Native Linux resource and platform layer for a Windows 3.x shell port"
 
 [features]
-default = ["x11"]
+default = ["desktop"]
+desktop = ["x11", "original-chooser", "original-taskman", "original-progman-group", "original-winfile", "original-win16", "original-win16-frame", "original-control", "original-clock", "original-notepad", "original-calc", "original-printman", "original-clipboard", "original-packager", "original-sysedit", "original-charmap", "original-tutor", "original-winmine", "original-solitaire", "original-calendar", "original-cardfile", "original-terminal", "original-pbrush", "original-write", "original-recorder"]
 x11 = ["dep:x11rb"]
 original-chooser = []
 original-taskman = ["x11"]

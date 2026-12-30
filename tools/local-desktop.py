@@ -208,7 +208,35 @@ def build_components(source,out,selected,plan=False,state=None,fingerprint=None,
 
 def write_new(path,data):
     with path.open("x",encoding="utf8",newline="\n") as f:f.write(data)
-def session(source,out,bindir):
+def export_session(out):
+    # One-time migration preserves all old session files and launch maps.
+    dest=out/"session.tsv"
+    if dest.is_file():return
+    path=out/"session.json"
+    with path.open("rb") as f:data=f.read(262145)
+    if len(data)>262144:raise ValueError("session.json is too large")
+    obj=json.loads(data.decode("utf8"))
+    if not isinstance(obj,dict) or set(obj)!={"wm","apps"} or not isinstance(obj["apps"],list) or not 1<=len(obj["apps"])<=32:
+        raise ValueError("invalid session.json")
+    rows=[]
+    for kind,argv in [("wm",obj["wm"])]+[("app",v) for v in obj["apps"]]:
+        if not isinstance(argv,list) or not 1<=len(argv)<=128 or not all(isinstance(a,str) and a and not any(c in a for c in "\t\r\n\0") for a in argv):
+            raise ValueError("invalid session command")
+        rows.append("\t".join([kind,*argv]))
+    data="winui-session-v1\n"+"\n".join(rows)+"\n"
+    if len(data.encode("utf8"))>262144:raise ValueError("session.tsv too large")
+    with tempfile.NamedTemporaryFile(mode="w",encoding="utf8",newline="\n",dir=out,delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            f.write(data);f.flush()
+        except Exception:
+            tmp.unlink(missing_ok=True);raise
+    try:os.replace(tmp,dest)
+    finally:tmp.unlink(missing_ok=True)
+def session(source,out,bindir,export_existing=False):
+    if export_existing:
+        export_session(out)
+        return
     if any(b in str(bindir) for b in ("\n","\t","\r")):raise ValueError("invalid binary directory")
     bindir=bindir.resolve()
     def b(name):
@@ -275,18 +303,19 @@ def session(source,out,bindir):
             "--launch-map",str(launch_file),"--menu",str(pm/"messages/usa/PROGMAN.RC"),"--header",str(pm/"PROGMAN.H"),
             "--menu-launch-map",str(out/"Program.menu.tsv"),"--position",pos])
     write_new(out/"session.json",json.dumps(cfg,indent=2)+"\n")
+    export_session(out)
     print("Private session manifest:",out/"session.json", "groups",len(groups), "items",sum(len(g) for _,_,g in groups))
 def main():
     ap=argparse.ArgumentParser(description=__doc__);sp=ap.add_subparsers(dest="mode",required=True)
     bp=sp.add_parser("build");bp.add_argument("source",type=Path);bp.add_argument("private",type=Path)
     bp.add_argument("--only",action="append",choices=[i[0] for i in COMPONENTS]);bp.add_argument("--plan",action="store_true");bp.add_argument("--resume",action="store_true",help="reuse completed components and continue an interrupted build")
-    ep=sp.add_parser("session");ep.add_argument("source",type=Path);ep.add_argument("private",type=Path);ep.add_argument("bin_dir",type=Path)
+    ep=sp.add_parser("session");ep.add_argument("source",type=Path);ep.add_argument("private",type=Path);ep.add_argument("bin_dir",type=Path);ep.add_argument("--export-existing",action="store_true")
     a=ap.parse_args();src=a.source.resolve()
     if not (src/"core/shell/progman/PROGMAN.H").is_file():ap.error("not a local win31 source root")
     try:
         out=outside(a.private,src)
         if a.mode=="build":build(src,out,a.only,a.plan,a.resume)
-        else:session(src,out,a.bin_dir)
+        else:session(src,out,a.bin_dir,a.export_existing)
     except KeyboardInterrupt:ap.exit(130,"Build interrupted. Run again with --resume to continue.\n")
     except (ValueError,OSError,subprocess.CalledProcessError) as e:ap.exit(1,str(e)+"\n")
 if __name__=="__main__":main()

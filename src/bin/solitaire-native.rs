@@ -1,5 +1,7 @@
+#[path = "../solitaire.rs"]
+mod solitaire;
+use solitaire::{proof, run};
 use std::{error::Error, path::Path};
-use win31_linux::solitaire::{proof, run};
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--proof"] {

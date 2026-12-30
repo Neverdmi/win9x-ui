@@ -1,0 +1,185 @@
+[package]
+name = "win31-linux"
+version = "0.1.0"
+edition = "2021"
+default-run = "win31-linux"
+description = "Native Linux resource and platform layer for a Windows 3.x shell port"
+
+[features]
+default = ["x11"]
+x11 = ["dep:x11rb"]
+original-chooser = []
+original-taskman = ["x11"]
+original-progman-group = []
+original-winfile = []
+original-win16 = []
+original-win16-frame = []
+original-control = []
+original-clock = ["x11"]
+original-notepad = ["x11"]
+original-calc = ["x11"]
+original-printman = ["x11"]
+original-clipboard = ["x11"]
+original-packager = ["x11"]
+original-sysedit = ["x11"]
+original-charmap = ["x11"]
+original-tutor = ["x11"]
+original-winmine = ["x11"]
+original-solitaire = ["x11"]
+original-calendar = ["x11"]
+original-cardfile = ["x11"]
+original-terminal = ["x11"]
+original-pbrush = ["x11"]
+original-write = ["x11"]
+original-recorder = ["x11"]
+
+[dependencies]
+x11rb = { version = "=0.14.0", optional = true }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[[bin]]
+name = "chooser-proof"
+path = "src/bin/chooser-proof.rs"
+required-features = ["original-chooser"]
+
+[[bin]]
+name = "chooser-native"
+path = "src/bin/chooser-native.rs"
+required-features = ["x11", "original-chooser"]
+[[bin]]
+name = "taskman-native"
+path = "src/bin/taskman-native.rs"
+required-features = ["original-taskman"]
+
+[[bin]]
+name = "progman-group"
+path = "src/bin/progman-group.rs"
+required-features = ["x11", "original-progman-group"]
+
+[[bin]]
+name = "winfile-native"
+path = "src/bin/winfile-native.rs"
+required-features = ["x11", "original-winfile"]
+
+[[bin]]
+name = "win31-host-wm"
+path = "src/bin/win31-host-wm.rs"
+required-features = ["x11"]
+[[bin]]
+name = "win16-proof"
+path = "src/bin/win16-proof.rs"
+required-features = ["original-win16"]
+
+[[bin]]
+name = "control-keyboard"
+path = "src/bin/control-keyboard.rs"
+required-features = ["original-control", "x11"]
+[[bin]]
+name = "accessory-clock"
+path = "src/bin/accessory-clock.rs"
+required-features = ["original-clock"]
+[[bin]]
+name = "accessory-notepad"
+path = "src/bin/accessory-notepad.rs"
+required-features = ["original-notepad"]
+[[bin]]
+name = "control-panel"
+path = "src/bin/control-panel.rs"
+required-features = ["original-control", "x11"]
+[[bin]]
+name = "printman-native"
+path = "src/bin/printman-native.rs"
+required-features = ["original-printman"]
+[[bin]]
+name = "win16-frame-proof"
+path = "src/bin/win16-frame-proof.rs"
+required-features = ["original-win16-frame"]
+[[bin]]
+name = "clipboard-native"
+path = "src/bin/clipboard-native.rs"
+required-features = ["original-clipboard"]
+
+[[bin]]
+name = "win31-framed-wm"
+path = "src/bin/win31-framed-wm.rs"
+required-features = ["x11", "original-win16-frame"]
+[[bin]]
+name = "accessory-calc"
+path = "src/bin/accessory-calc.rs"
+required-features = ["original-calc"]
+
+[[bin]]
+name = "packager-native"
+path = "src/bin/packager-native.rs"
+required-features = ["original-packager"]
+
+
+[[bin]]
+name = "sysedit-native"
+path = "src/bin/sysedit-native.rs"
+required-features = ["original-sysedit"]
+
+
+[[bin]]
+name = "charmap-native"
+path = "src/bin/charmap-native.rs"
+required-features = ["original-charmap"]
+
+
+[[bin]]
+name = "winmine-native"
+path = "src/bin/winmine-native.rs"
+required-features = ["original-winmine"]
+
+
+[[bin]]
+name = "accessory-calendar"
+path = "src/bin/accessory-calendar.rs"
+required-features = ["original-calendar"]
+
+
+[[bin]]
+name = "accessory-cardfile"
+path = "src/bin/accessory-cardfile.rs"
+required-features = ["original-cardfile"]
+
+
+[[bin]]
+name = "terminal-native"
+path = "src/bin/terminal-native.rs"
+required-features = ["original-terminal"]
+
+
+[[bin]]
+name = "pbrush-native"
+path = "src/bin/pbrush-native.rs"
+required-features = ["original-pbrush"]
+
+
+[[bin]]
+name = "write-native"
+path = "src/bin/write-native.rs"
+required-features = ["original-write"]
+
+[[bin]]
+name = "recorder-native"
+path = "src/bin/recorder-native.rs"
+required-features = ["original-recorder"]
+
+[[bin]]
+name = "solitaire-native"
+path = "src/bin/solitaire-native.rs"
+required-features = ["original-solitaire"]
+
+[[bin]]
+name = "tutor-native"
+path = "src/bin/tutor-native.rs"
+required-features = ["original-tutor"]
+
+[[bin]]
+name = "wallpaper-native"
+path = "src/bin/wallpaper-native.rs"
+required-features = ["x11"]

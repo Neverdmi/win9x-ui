@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import subprocess
 import sys
 import time
@@ -74,6 +75,9 @@ def main():
     p.add_argument("--display",required=True)
     p.add_argument("--manifest",type=Path,required=True)
     args=p.parse_args()
+    def stop_session(_signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop_session)
     try:
         run(args.display,args.manifest)
     except KeyboardInterrupt:

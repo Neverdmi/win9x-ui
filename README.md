@@ -33,32 +33,66 @@ cargo test --locked
 
 This builds the generic resource probe and experimental X11 window host. Each original-handler target must be built **separately** with the matching private object and feature. Enabling all features in one build is deliberately unsupported: the original Win16 applications can export overlapping symbol names. See the per-component instructions below.
 
-## Build and run the full local X11 session (Debian x86-64)
+## Build and start the full X11 desktop (Debian x86-64)
 
-Install the compiler, Python, and X11 development/test dependencies:
-
-```sh
-sudo apt install build-essential python3 rustc cargo libx11-dev libxtst-dev xvfb xauth xserver-xephyr xfonts-base
-```
-
-Use a sufficiently recent stable Rust toolchain. Run from the repository root;
-the output directories must not already exist.
+Install the dependencies once:
 
 ```sh
-python3 tools/local-desktop.py build local-original ../win31-build
-python3 tools/local-desktop.py session local-original ../win31-session ../win31-build/bin
+sudo apt install build-essential python3 rustc cargo libx11-dev libxtst-dev xorg xinit xvfb xauth xserver-xephyr xfonts-base
 ```
 
-From a terminal in an existing graphical session, start a private X server
-and launch the native desktop:
+From the checkout, compile and install the small Rust session launcher:
+
+```sh
+cargo build --locked --release --no-default-features --bin winui
+sudo install -m 755 target/release/winui /usr/local/bin/winui
+```
+
+Build the original-handler applications once (skip this if the earlier
+`python3 tools/local-desktop.py build local-original ../win31-build` completed):
+
+```sh
+winui build
+```
+
+At a **local text console**, start a real Xorg desktop:
+
+```sh
+winui start
+```
+
+The launcher generates the session manifest from the compiled applications
+on first use, then invokes normal startx with the desktop as its client.
+It does not rebuild the applications on every startup, replace your existing
+window manager or make persistent changes to your login configuration.
+Use the VM console, not a remote SSH shell, for local Xorg startup.
+
+To use startx directly without changing an existing ~/.xinitrc:
+
+```sh
+startx /usr/local/bin/winui session -- -nolisten tcp
+```
+
+For plain startx, set your own ~/.xinitrc to:
+
+```sh
+#!/bin/sh
+exec /usr/local/bin/winui session
+```
+
+Do not overwrite an existing ~/.xinitrc without saving it first. To test from
+an existing graphical desktop, use a separate Xephyr display instead:
 
 ```sh
 Xephyr :99 -screen 1024x768 -nolisten tcp &
-python3 tools/run-session.py --display :99 --manifest ../win31-session/session.json
+DISPLAY=:99 winui session
 ```
 
-See [Native X11 session runner](docs/native-x11-session.md) for headless testing
-and details.
+If you moved the checkout or use different output directories, set WINUI_ROOT,
+WINUI_BUILD_DIR and WINUI_SESSION_DIR to those absolute paths. Defaults are the
+checkout and its sibling win31-build / win31-session directories.
+See [Native X11 session runner](docs/native-x11-session.md) for details.
+
 ## Run original menu resource probe
 
 ```sh

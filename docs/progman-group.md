@@ -1,5 +1,7 @@
 # Program Manager: native group routines
 
+> Historical implementation milestone: descriptions of linked original routines and private C-object preparation below refer to the earlier port. The current desktop is Rust-only, uses resource data, and builds with `cargo build --locked --release`. See [current migration](rust-only.md).
+
 This optional component combines seven unchanged original routines from an
 authorized external `PMGROUP.C` tree with a new Rust host and X11 group view.
 It does not bundle the source, original objects or icons. The included local

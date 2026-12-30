@@ -1,26 +1,17 @@
-//! Native Linux tree host for original File Manager path comparator.
-//! All path records are owned by this module, with stable parent pointers.
+//! Native Linux directory tree and path ordering.
+//! All path records are owned by this module.
 use super::{name_bytes, R};
 use std::cmp::Ordering;
-use std::ffi::c_int;
 use std::fs;
 use std::path::{Path, PathBuf};
 const MAX_NODES: usize = 1024;
 const MAX_SCAN: usize = 8192;
 const MAX_DEPTH: u8 = 32;
 
-#[repr(C)]
 struct Node {
-    parent: *const Node,
     depth: u8,
     name: [u8; 256],
 }
-const _: () = assert!(std::mem::offset_of!(Node, depth) == std::mem::size_of::<*const Node>());
-const _: () = assert!(std::mem::offset_of!(Node, name) == std::mem::size_of::<*const Node>() + 1);
-extern "C" {
-    fn CompareNodes(a: *const Node, b: *const Node) -> c_int;
-}
-
 struct Entry {
     node: Box<Node>,
     parent: Option<usize>,
@@ -63,16 +54,16 @@ impl Tree {
         if self.nodes.len() >= MAX_NODES || name.len() > 255 || name.contains(&0) {
             return Err("tree node bound".into());
         }
-        let (p, depth) = match parent {
-            Some(i) => (
-                (&*self.nodes.get(i).ok_or("bad parent")?.node) as *const Node,
-                self.nodes[i]
-                    .node
-                    .depth
-                    .checked_add(1)
-                    .ok_or("depth overflow")?,
-            ),
-            None => (std::ptr::null(), 0),
+        let depth = match parent {
+            Some(i) => self
+                .nodes
+                .get(i)
+                .ok_or("bad parent")?
+                .node
+                .depth
+                .checked_add(1)
+                .ok_or("depth overflow")?,
+            None => 0,
         };
         if depth > MAX_DEPTH {
             return Err("tree depth bound".into());
@@ -81,11 +72,7 @@ impl Tree {
         raw[..name.len()].copy_from_slice(name);
         let index = self.nodes.len();
         self.nodes.push(Entry {
-            node: Box::new(Node {
-                parent: p,
-                depth,
-                name: raw,
-            }),
+            node: Box::new(Node { depth, name: raw }),
             parent,
             path,
             loaded: false,
@@ -156,8 +143,7 @@ impl Tree {
         Ok(())
     }
     fn rebuild(&mut self) {
-        // The original CompareNodes orders ancestors before descendants, and
-        // compares complete paths using ComparePath from the same source.
+        // Order ancestors before descendants, comparing complete component paths.
         let mut ordered = Vec::new();
         for i in 0..self.nodes.len() {
             let mut p = self.nodes[i].parent;
@@ -173,11 +159,37 @@ impl Tree {
                 ordered.push(i);
             }
         }
-        ordered.sort_by(|a, b| {
-            unsafe { CompareNodes(&*self.nodes[*a].node, &*self.nodes[*b].node) }.cmp(&0)
-        });
+        ordered.sort_by(|a, b| self.compare(*a, *b));
         self.visible = ordered;
         self.offset = self.offset.min(self.visible.len().saturating_sub(1));
+    }
+    fn compare(&self, a: usize, b: usize) -> Ordering {
+        let chain = |mut i: usize| {
+            let mut out = vec![];
+            loop {
+                out.push(i);
+                match self.nodes[i].parent {
+                    Some(p) => i = p,
+                    None => break,
+                }
+            }
+            out.reverse();
+            out
+        };
+        let (a, b) = (chain(a), chain(b));
+        for (&a, &b) in a.iter().zip(&b) {
+            let an = self.nodes[a].node.name;
+            let bn = self.nodes[b].node.name;
+            let ord = an
+                .iter()
+                .map(u8::to_ascii_uppercase)
+                .cmp(bn.iter().map(u8::to_ascii_uppercase))
+                .then_with(|| an.cmp(&bn));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
     }
     pub fn sync(&mut self, path: &Path) -> R<()> {
         if path == self.nodes[self.selected].path {
@@ -242,7 +254,7 @@ pub fn proof() -> R<()> {
     if t.visible != [root, a, aa, az, z, za] {
         return Err("original path ordering mismatch".into());
     }
-    if unsafe { CompareNodes(&*t.nodes[a].node, &*t.nodes[a].node) }.cmp(&0) != Ordering::Equal {
+    if t.compare(a, a) != Ordering::Equal {
         return Err("original self comparison mismatch".into());
     }
     t.collapse(a);

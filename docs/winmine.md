@@ -1,5 +1,7 @@
 # Original Minesweeper on native Linux/X11
 
+> Historical implementation milestone: descriptions of linked original routines and private C-object preparation below refer to the earlier port. The current desktop is Rust-only, uses resource data, and builds with `cargo build --locked --release`. See [current migration](rust-only.md).
+
 The entire original RTNS.C game-core body (after its platform-specific include preamble) and original Rnd from UTIL.C are compiled locally unchanged against the original local headers. The Rust host supplies display hooks, window sizing, user input and X11 bitmap rendering. Original gameplay handles mine generation, empty-square propagation, first-click relocation of mines, marking/question-mark cycling, chord reveal, timing, win/lose, and reset. Beginner, Intermediate, and Expert use original level sizes and mine counts. Sound callbacks intentionally do nothing: no tunes are reproduced.
 
 The Rust frontend loads the original color or monochrome BLOCKS, LED and BUTTON BMP sprite sheets, slices tiles in their original bottom-up order, and uploads their original palette pixels directly to X11 pixmaps. Original menu and title are loaded from MENU.INC and STRINGS.INC. Left click reveal, right click mark, Shift+left or middle click chord, face button reset, New/F2, level switching and color/mark toggles work. Original custom-level and best-time dialogs, timer pausing on inactive windows, mouse-down face animation and help are not yet ported.

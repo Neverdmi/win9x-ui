@@ -1,6 +1,6 @@
 //! Windows Write local native search/text-view component.
-//! Actual match semantics are provided by separately compiled original routines.
-use std::{error::Error, fs, io::Write, path::Path, sync::Mutex};
+//! Search and replacement are implemented as bounded Rust byte operations.
+use std::{error::Error, fs, io::Write, path::Path};
 use win31_linux::{
     abi::Defines,
     dialog::{self, Dialog},
@@ -16,21 +16,74 @@ use x11rb::{
 };
 type R<T> = Result<T, Box<dyn Error>>;
 const MAX_DOC: usize = 65536;
-static SERIAL: Mutex<()> = Mutex::new(());
-extern "C" {
-    fn write_replace(query: *const u8, qlen: i32, out: *mut u8, capacity: i32) -> i32;
-    fn write_search(
-        doc: *const u8,
-        len: i32,
-        start: i32,
-        query: *const u8,
-        qlen: i32,
-        match_case: i32,
-        first: *mut i32,
-        limit: *mut i32,
-    ) -> i32;
+#[derive(Clone, Copy)]
+enum Token {
+    Byte(u8),
+    Any,
+    Paragraph,
+    White,
 }
-
+fn tokens(pattern: &[u8]) -> Vec<Token> {
+    let mut iter = pattern.iter().copied();
+    let mut out = Vec::new();
+    while let Some(b) = iter.next() {
+        out.push(match b {
+            b'?' => Token::Any,
+            b'^' => match iter.next() {
+                Some(b't' | b'T') => Token::Byte(b'\t'),
+                Some(b'p' | b'P') => Token::Paragraph,
+                Some(b'w' | b'W') => Token::White,
+                Some(c) => Token::Byte(c),
+                None => Token::Byte(b'^'),
+            },
+            c => Token::Byte(c),
+        });
+    }
+    out
+}
+fn match_at(text: &[u8], mut i: usize, tokens: &[Token], case: bool) -> Option<usize> {
+    for token in tokens {
+        match token {
+            Token::Byte(b) => {
+                let got = *text.get(i)?;
+                if !(if case {
+                    *b == got
+                } else {
+                    b.eq_ignore_ascii_case(&got)
+                }) {
+                    return None;
+                }
+                i += 1;
+            }
+            Token::Any => {
+                let b = *text.get(i)?;
+                if b == b'\r' || b == b'\n' {
+                    return None;
+                }
+                i += 1;
+            }
+            Token::Paragraph => {
+                if text.get(i..i + 2) == Some(b"\r\n") {
+                    i += 2;
+                } else if text.get(i) == Some(&b'\n') {
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            Token::White => {
+                let start = i;
+                while text.get(i).is_some_and(|b| matches!(*b, b' ' | b'\t')) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(i)
+}
 fn find(
     text: &[u8],
     pattern: &[u8],
@@ -46,57 +99,38 @@ fn find(
     {
         return Err("bounded Write search input invalid".into());
     }
-    let _guard = SERIAL.lock().map_err(|_| "search lock")?;
-    let mut at = start;
-    loop {
-        let (mut a, mut b) = (0, 0);
-        let rc = unsafe {
-            write_search(
-                text.as_ptr(),
-                text.len() as i32,
-                at as i32,
-                pattern.as_ptr(),
-                pattern.len() as i32,
-                i32::from(case),
-                &mut a,
-                &mut b,
-            )
-        };
-        if rc == 0 {
-            return Ok(None);
+    let tokens = tokens(pattern);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for a in start..text.len() {
+        if whole && a > 0 && word(text[a - 1]) {
+            continue;
         }
-        if rc != 1 || a < at as i32 || b < a || b > text.len() as i32 {
-            return Err("original search rejected input".into());
+        if let Some(b) = match_at(text, a, &tokens, case) {
+            if !whole || b == text.len() || !word(text[b]) {
+                return Ok(Some((a, b)));
+            }
         }
-        let (a, b) = (a as usize, b as usize);
-        let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-        if !whole || ((a == 0 || !word(text[a - 1])) && (b == text.len() || !word(text[b]))) {
-            return Ok(Some((a, b)));
-        }
-        if a >= text.len() {
-            return Ok(None);
-        }
-        at = a + 1;
     }
+    Ok(None)
 }
 fn replacement(pattern: &[u8]) -> R<Vec<u8>> {
     if pattern.len() > 128 {
         return Err("replacement length".into());
     }
-    let _guard = SERIAL.lock().map_err(|_| "search lock")?;
-    let mut out = vec![0u8; 260];
-    let n = unsafe {
-        write_replace(
-            pattern.as_ptr(),
-            pattern.len() as i32,
-            out.as_mut_ptr(),
-            260,
-        )
-    };
-    if !(0..=260).contains(&n) {
-        return Err("original replacement rejected input".into());
+    let mut out = Vec::new();
+    let mut iter = pattern.iter().copied();
+    while let Some(b) = iter.next() {
+        if b == b'^' {
+            match iter.next() {
+                Some(b't' | b'T') => out.push(b'\t'),
+                Some(b'p' | b'P') => out.extend_from_slice(b"\r\n"),
+                Some(c) => out.push(c),
+                None => out.push(b'^'),
+            }
+        } else {
+            out.push(b);
+        }
     }
-    out.truncate(n as usize);
     Ok(out)
 }
 fn replace_all(

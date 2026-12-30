@@ -1,58 +1,32 @@
-# Native Paintbrush: original drawing procedures
+# Native Rust Paintbrush
 
-The optional Paintbrush build compiles twenty-four exact routine bodies from
-a caller-authorized local Windows 3.1 Paintbrush source tree. New Rust code
-provides the native X11 window, raster canvas, GDI pen/brush selection, shape
-output, flood fill, input/event tracking, and scratch undo/export.
+The current X11 editor uses an independently authored Rust raster engine.
+The original Windows 3.1 menu and toolbar bitmap are still loaded from local
+resources. The original 28 swatches are stored as plain RGB numeric data in
+`PALETTE.RGB` (one decimal `R G B` triplet per line). No C or ASM implementation,
+old ABI object, or C compiler participates in the editor build or runtime.
 
-Original code executed in the editor includes the full LineDP, RectDP,
-OvalDP, rounded-rectangle DP and RollerDP tool handlers; their original
-Draw* procedures, shape/aspect constraints, color shape wrappers, brush
-polygon path generation (PolyTo), and toolbox InvertButton. The original
-tool handlers choose pen/brush and call the new native GDI operations.
-The bridge runs color mode without magnification. Dormant monochrome code
-paths are not supported. Brush erasing uses the actual original PolyTo
-geometry with the selected background brush.
+Current tools: brush, eraser, line (Shift constrains to horizontal, vertical,
+or diagonal), outlined and filled rectangles, rounded rectangles and ellipses
+(Shift constrains their bounds to squares), and connected-color flood fill.
+The editor clips operations to the canvas; one-step undo restores the actual
+prior pixel buffer, and cancel/no-op strokes do not replace it. The toolbox
+inverts only the selected bitmap cell. Color palette, line sizes and resource
+menus retain their original appearance.
 
-The original external PBRUSH.RC menu, CTOOLS.BMP toolbar, header tool IDs,
-and 28-color WINDATA palette are read at runtime. No original resources or
-sources are bundled. Unsupported original tool/menu entries do not perform
-substitute actions.
+Full historical file formats, text, airbrush, selection, printing, OLE,
+magnification and some original menu commands remain unimplemented. The
+optional scratch BMP export creates a new file only and never overwrites.
 
-Supported current tools: brush, eraser, line with shift snapping, hollow/
-filled rectangle, hollow/filled rounded rectangle, hollow/filled ellipse,
-and roller fill. Scratch one-step undo, canvas clearing, palette selection,
-line size, tool/palette visibility are host-side functionality. Native
-shape rasterization is a bounded GDI compatibility subset, not the original
-display driver. Full Paintbrush persistence formats, text, airbrush,
-selection tools, printing, OLE, magnification and original menus are future
-work. The editor does not overwrite files: optional scratch export uses
-create-new 24-bit BMP only.
+## Build and test
 
-## Local build
+```sh
+cargo build --locked --release --no-default-features --features x11,original-pbrush --bin pbrush-native
+xvfb-run -a target/release/pbrush-native local-original/apps/pbrush --smoke
+# Interactive:
+target/release/pbrush-native local-original/apps/pbrush
+```
 
-~~~sh
-python3 tools/prepare-pbrush.py /path/to/authorized/apps/pbrush /path/to/private-build
-export CARGO_TARGET_DIR=/path/to/private-build/target
-export RUSTFLAGS="-C link-arg=/path/to/private-build/pbrush-original.o"
-cargo build --locked --release --features original-pbrush --bin pbrush-native
-"$CARGO_TARGET_DIR/release/pbrush-native" /path/to/authorized/apps/pbrush
-~~~
-
-For a native X11 smoke test:
-
-~~~sh
-xvfb-run -a "$CARGO_TARGET_DIR/release/pbrush-native" /path/to/authorized/apps/pbrush --smoke
-~~~
-
-Optional explicit scratch export when leaving the interactive window:
-
-~~~sh
-"$CARGO_TARGET_DIR/release/pbrush-native" /path/to/authorized/apps/pbrush --scratch-out /path/to/new-scratch.bmp
-~~~
-
-Choose a tool on the original bitmap, select color, drag on the canvas,
-and release to commit. Right mouse cancels active drag or selects background
-color in the palette. Ctrl+Z undoes one operation. Escape exits (or cancels a
-drag/open menu first). Scratch translation is local only; no desktop changes.
-The generated C and ELF object stay outside this repository.
+Choose a supported tool on the toolbar, select a foreground swatch, drag
+on the canvas and release. Right click cancels a pending drag or selects a
+background swatch. Ctrl+Z undoes the previously committed operation.

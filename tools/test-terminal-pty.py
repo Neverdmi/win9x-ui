@@ -67,8 +67,6 @@ def main():
                     break
                 time.sleep(.05)
             assert window, "Terminal did not map"
-            focus(d, window, 1, 0)
-            sync(d, 0)
             atom = intern(d, b"_WIN31_TERMINAL_TEST_SCREEN", 0)
             def rows():
                 kind, fmt, n, remaining, data = W(), C.c_int(), W(), W(), P(C.c_ubyte)()
@@ -111,11 +109,17 @@ def main():
                 for ch in line:
                     key(ord(ch))
                 key(0xff0d)
-            # Wait for the prompt before generating the first command.
+            # The screen property is published after map and PTY startup.
+            # Wait before focusing, since WM_NAME may appear on an unmapped
+            # window when the host is busy compiling in parallel.
             for _ in range(100):
                 if any(b"$" in row or b"#" in row for row in rows()):
                     break
                 time.sleep(.05)
+            else:
+                raise AssertionError("Terminal did not publish its shell prompt")
+            focus(d, window, 1, 0)
+            sync(d, 0)
             # The exact answer isn't present in the echoed command.
             type_line("echo $((19+23))")
             wait_for(b"42")

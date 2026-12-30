@@ -1,5 +1,7 @@
 # Native USER/GDI host (first interoperable subset)
 
+> Historical implementation milestone: descriptions of linked original routines and private C-object preparation below refer to the earlier port. The current desktop is Rust-only, uses resource data, and builds with `cargo build --locked --release`. See [current migration](rust-only.md).
+
 The public Rust module **win16_user_gdi** supplies:
 
 - 16-bit opaque logical handles, parent/child control trees, control IDs,

@@ -1,6 +1,6 @@
 # File Manager: native Linux milestone
 
-The native `winfile-native` target loads the original FRAMEMENU and OTHERDLG resources at runtime and calls five original routines compiled from separately supplied source: CompareDTA, MatchFile, ComparePath, CompareNodes, OtherDlgProc. These preserve original sorting, DOS wildcard filtering, tree ordering, and original Partial Details checkbox behavior. Newly authored Rust code supplies Linux filesystem operations and X11 window/input drawing; original source bodies and resources are not modified by this host adapter.
+The native `winfile-native` target loads original FRAMEMENU and OTHERDLG resources. Independently authored Rust supplies file sorting, DOS-style wildcard filtering, tree ordering, Partial Details checkboxes, X11 drawing and Linux filesystem operations.
 
 ## Browse the real Linux filesystem
 
@@ -15,19 +15,16 @@ Operations use normal OS permissions. The native copy stage is temporary and pri
 ## Build from local materials
 
 ```sh
-python3 tools/prepare-winfile.py /path/to/winfile /path/to/private-build
-export CARGO_TARGET_DIR=/path/to/private-build/target
-export RUSTFLAGS="-C link-arg=/path/to/private-build/winfile-local.o"
 cargo build --locked --release --no-default-features --features x11,original-winfile --bin winfile-native
-"$CARGO_TARGET_DIR/release/winfile-native" /path/to/winfile
-"$CARGO_TARGET_DIR/release/winfile-native" /path/to/winfile --directory /path/to/browse
+target/release/winfile-native local-original/core/shell/winfile
+target/release/winfile-native local-original/core/shell/winfile --directory /path/to/browse
 ```
 
-Append `--filter '*.TXT'` to filter filenames, `--proof` for display-free original comparator proof and listing, or `--smoke` for X11 window creation. The old original X11 regression and new native navigation/operation fixture are both isolated from the normal display:
+Append `--filter '*.TXT'` to filter filenames, `--proof` for display-free comparator proof and listing, or `--smoke` for X11 window creation. The X11 regression and new native navigation/operation fixture are both isolated from the normal display:
 
 ```sh
-python3 tools/prepare-winfile-test.py /path/to/winfile "$CARGO_TARGET_DIR/release/winfile-native"
-python3 tools/test-winfile-modern.py /path/to/winfile "$CARGO_TARGET_DIR/release/winfile-native"
+python3 tools/prepare-winfile-test.py /path/to/winfile "target/release/winfile-native"
+python3 tools/test-winfile-modern.py /path/to/winfile "target/release/winfile-native"
 ```
 
 Limitations: 8192 directory entries per scan, 1024 cached tree nodes, 32 tree nesting levels, bounded recursive directory copy (64 depth, 8192 nodes, 4 GiB), 64 KiB file preview, original 32-bit length comparator and DOS dates based on UTC. The stock X11 core font substitutes non-ASCII glyphs but selected filesystem paths retain native filename bytes. DOS drive formatting, networking, association dialogs, original toolbar/MDI frame, original icons, recursive expand-all and Help viewer remain unported.

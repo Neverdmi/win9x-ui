@@ -1,6 +1,6 @@
 //! Local File Manager native platform adapter. New Rust code only.
 use std::cmp::Ordering;
-use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,58 +45,6 @@ struct Dta {
 const _: () = assert!(std::mem::size_of::<Dta>() == 268);
 const _: () = assert!(std::mem::offset_of!(Dta, time) == 4);
 const _: () = assert!(std::mem::offset_of!(Dta, name) == 10);
-extern "C" {
-    fn CompareDTA(a: u16, b: u16, sort: u16, dta: *const Dta) -> c_int;
-    fn MatchFile(filename: *const c_char, spec: *const c_char) -> c_int;
-}
-#[no_mangle]
-extern "C" fn GlobalLock(h: *mut c_void) -> *mut c_void {
-    h
-}
-#[no_mangle]
-extern "C" fn GlobalUnlock(_: *mut c_void) -> c_int {
-    0
-}
-#[no_mangle]
-unsafe extern "C" fn lstrcmp(a: *const c_char, b: *const c_char) -> c_int {
-    order(
-        CStr::from_ptr(a)
-            .to_bytes()
-            .cmp(CStr::from_ptr(b).to_bytes()),
-    )
-}
-#[no_mangle]
-unsafe extern "C" fn lstrcmpi(a: *const c_char, b: *const c_char) -> c_int {
-    let a = CStr::from_ptr(a)
-        .to_bytes()
-        .iter()
-        .map(|b| b.to_ascii_uppercase());
-    let b = CStr::from_ptr(b)
-        .to_bytes()
-        .iter()
-        .map(|b| b.to_ascii_uppercase());
-    order(a.cmp(b))
-}
-fn order(v: Ordering) -> c_int {
-    match v {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-#[no_mangle]
-unsafe extern "C" fn AnsiNext(s: *const c_char) -> *const c_char {
-    if *s == 0 {
-        s
-    } else {
-        s.add(1)
-    }
-}
-#[no_mangle]
-extern "C" fn IsDBCSLeadByte(_: u8) -> c_int {
-    0
-}
-
 #[derive(Clone, Copy)]
 struct Ids {
     dir: u16,
@@ -150,13 +98,84 @@ fn name_bytes(name: &OsStr) -> Vec<u8> {
         name.to_string_lossy().as_bytes().to_vec()
     }
 }
+fn glob(text: &[u8], pattern: &[u8]) -> bool {
+    // Greedy wildcard matcher with a single saved star, no recursion.
+    let (mut i, mut j, mut star, mut consumed) = (0, 0, None, 0);
+    while i < text.len() {
+        if j < pattern.len() && (pattern[j] == b'?' || pattern[j].eq_ignore_ascii_case(&text[i])) {
+            i += 1;
+            j += 1;
+        } else if j < pattern.len() && pattern[j] == b'*' {
+            star = Some(j);
+            j += 1;
+            consumed = i;
+        } else if let Some(pos) = star {
+            consumed += 1;
+            i = consumed;
+            j = pos + 1;
+        } else {
+            return false;
+        }
+    }
+    while pattern.get(j) == Some(&b'*') {
+        j += 1;
+    }
+    j == pattern.len()
+}
 fn matches_filename(bytes: &[u8], pattern: &CString) -> bool {
-    let Ok(name) = CString::new(bytes.iter().map(u8::to_ascii_uppercase).collect::<Vec<_>>())
-    else {
-        return false;
+    let pat = pattern.as_bytes();
+    if pat == b"*.*" {
+        return true;
+    }
+    // DOS-style "name.*" accepts an extensionless filename.
+    glob(bytes, pat)
+        || (!bytes.contains(&b'.') && pat.ends_with(b".*") && glob(bytes, &pat[..pat.len() - 2]))
+}
+fn raw_name(d: &Dta) -> &[u8] {
+    d.name.split(|&b| b == 0).next().unwrap_or_default()
+}
+fn extension(name: &[u8]) -> &[u8] {
+    name.iter()
+        .rposition(|&b| b == b'.')
+        .map(|i| &name[i + 1..])
+        .unwrap_or_default()
+}
+fn lexical(a: &[u8], b: &[u8]) -> Ordering {
+    a.iter()
+        .map(u8::to_ascii_uppercase)
+        .cmp(b.iter().map(u8::to_ascii_uppercase))
+        .then_with(|| a.cmp(b))
+}
+fn compare_dta(a: &Dta, b: &Dta, mode: u16, ids: Ids) -> Ordering {
+    let rank = |d: &Dta| {
+        if d.attrib & ids.parent != 0 {
+            0
+        } else if d.attrib & ids.dir != 0 {
+            1
+        } else {
+            2
+        }
     };
-    // The original helper requires null-terminated, uppercased ANSI strings.
-    unsafe { MatchFile(name.as_ptr(), pattern.as_ptr()) != 0 }
+    let order = rank(a).cmp(&rank(b));
+    if order != Ordering::Equal {
+        return order;
+    }
+    let (an, bn) = (raw_name(a), raw_name(b));
+    if rank(a) == 2 {
+        let order = if mode == ids.sort[1] {
+            lexical(extension(an), extension(bn))
+        } else if mode == ids.sort[2] {
+            b.length.cmp(&a.length)
+        } else if mode == ids.sort[3] {
+            (b.date, b.time).cmp(&(a.date, a.time))
+        } else {
+            Ordering::Equal
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    lexical(an, bn)
 }
 fn pattern(s: &str) -> R<CString> {
     if s.len() > 255 || !s.is_ascii() || s.contains('/') || s.contains('\\') || s.is_empty() {
@@ -283,15 +302,15 @@ impl List {
     }
     fn resort(&mut self) {
         self.ordered = (0..self.entries.len() as u16).collect();
-        let ptr = self.entries.as_ptr();
+        let entries = &self.entries;
+        let ids = self.ids;
         let id = self.ids.sort[self.sort];
         self.ordered.sort_by(|a, b| {
             if a == b {
                 return Ordering::Equal;
             }
-            // CompareDTA is the separately compiled original function. The
-            // only self-comparison guard avoids its parent-row asymmetry.
-            unsafe { CompareDTA(*a, *b, id, ptr) }.cmp(&0)
+            // Parent first, directories before files, followed by the selected sort.
+            compare_dta(&entries[*a as usize], &entries[*b as usize], id, ids)
         });
         self.selected = None;
         self.offset = 0;
@@ -1642,7 +1661,7 @@ fn proof(ids: Ids) -> R<()> {
             if a == b {
                 Ordering::Equal
             } else {
-                unsafe { CompareDTA(*a, *b, *id, rows.as_ptr()) }.cmp(&0)
+                compare_dta(&rows[*a as usize], &rows[*b as usize], *id, ids)
             }
         });
         if order != expected[i] {

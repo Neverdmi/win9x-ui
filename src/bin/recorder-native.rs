@@ -26,10 +26,10 @@ fn proof() {
     host::fail_allocate(false);
     assert!(host::begin());
     let s = host::snapshot();
-    assert!(s.recording && s.timer && s.header_valid);
+    assert!(s.recording && s.pending_count == 3);
     host::end(false);
     let s = host::snapshot();
-    assert!(!s.recording && !s.timer && s.macros.is_empty());
+    assert!(!s.recording && s.pending_count == 0 && s.macros.is_empty());
     assert!(host::begin());
     host::fail_stop(true);
     host::end(true);
@@ -60,8 +60,22 @@ fn proof() {
     host::stop();
     assert!(!host::snapshot().playing);
     host::new_file();
+    let cleared = host::snapshot();
+    assert!(cleared.macros.is_empty() && cleared.playback.is_empty() && !cleared.changed);
+    assert!(!host::play(0));
+    for expected in 1..=16 {
+        assert!(host::begin());
+        assert!(!host::begin());
+        assert!(!host::play(0));
+        host::end(true);
+        assert_eq!(host::snapshot().macros.last().unwrap().id, expected);
+    }
+    assert!(!host::begin());
+    assert!(!host::play(16));
+    assert!(host::play(15));
+    host::new_file();
     assert!(host::snapshot().macros.is_empty());
-    println!("RECORDER_ORIGINAL_LIFECYCLE_PASS allocation failure, discard, record failure, commit, list ID, isolated fixture replay, stop, cleanup");
+    println!("RECORDER_RUST_LIFECYCLE_PASS allocation failure, discard, record failure, commit, bounded list IDs, isolated fixture replay, stop, cleanup");
 }
 fn mark(entries: &mut [Entry]) {
     for e in entries {
@@ -352,7 +366,7 @@ fn main() -> Res<()> {
         assert!(host::play(0));
         draw(&p, &state, 0)?;
         assert_eq!(host::snapshot().playback.len(), 3);
-        println!("RECORDER_ORIGINAL_X11_PASS fixture-only replay");
+        println!("RECORDER_RUST_X11_PASS fixture-only replay");
         host::new_file();
         return Ok(());
     }

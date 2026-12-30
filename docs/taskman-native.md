@@ -1,5 +1,7 @@
 # Task Manager / Task List (local original-handler port)
 
+> Historical implementation milestone: descriptions of linked original routines and private C-object preparation below refer to the earlier port. The current desktop is Rust-only, uses resource data, and builds with `cargo build --locked --release`. See [current migration](rust-only.md).
+
 This optional component compiles the original `ActivateSelectedWindow` and
 `TaskmanDlgProc` function bodies without edits from a locally supplied
 `TASKMAN.C`. A small generated C header maps Win16 types to the native

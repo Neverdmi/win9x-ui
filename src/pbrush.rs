@@ -1,18 +1,15 @@
-//! Native Paintbrush host. The original source bodies are optional local C objects.
+//! Native Rust Paintbrush raster editor and resource loader.
 use std::{
     fs,
     path::{Path, PathBuf},
 };
-use win31_linux::abi::Defines;
 use win31_linux::resource::{self, Entry, Menu};
 pub use win31_linux::win16_frame::Bitmap;
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
     pub x: i32,
     pub y: i32,
 }
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawRect {
     pub left: i32,
@@ -170,7 +167,6 @@ pub struct PaintResources {
 impl PaintResources {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, String> {
         let root = root.as_ref();
-        let defs = Defines::read(file_case(root, "PBRUSH.H")?).map_err(|e| e.to_string())?;
         let rc = file_case(&root.join("messages").join("usa"), "PBRUSH.RC")?;
         let raw = fs::read(rc).map_err(|e| e.to_string())?;
         let rc = String::from_utf8_lossy(&raw);
@@ -208,51 +204,43 @@ impl PaintResources {
             )?)
             .map_err(|e| e.to_string())?,
         )?;
-        let raw = fs::read(file_case(root, "WINDATA.C")?).map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&raw);
-        let start = text.find("defltColor[").ok_or("palette absent")?;
-        let palette = text[start..]
-            .split("};")
-            .next()
-            .ok_or("palette malformed")?;
+        // The historical palette is data, not C implementation. Its neutral
+        // resource has one RGB triplet per line in original swatch order.
+        let raw = fs::read_to_string(file_case(root, "PALETTE.RGB")?).map_err(|e| e.to_string())?;
+        if raw.len() > 4096 {
+            return Err("palette resource too large".into());
+        }
         let mut values = Vec::new();
-        for part in palette.split("RGB(").skip(1) {
-            let v: Vec<u8> = part
-                .split(')')
-                .next()
-                .ok_or("palette closing")?
-                .split(',')
-                .map(|v| v.trim().parse())
-                .collect::<Result<_, _>>()
-                .map_err(|_| "palette RGB")?;
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let v = line
+                .split_whitespace()
+                .map(str::parse::<u8>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "invalid RGB channel")?;
             if v.len() != 3 {
-                return Err("palette channels".into());
+                return Err("expected RGB triplet".into());
             }
             values.push(u32::from(v[0]) | (u32::from(v[1]) << 8) | (u32::from(v[2]) << 16));
         }
         let palette = values
             .try_into()
             .map_err(|_| "palette expected 28 colors")?;
+        // Original toolbar bitmap contains 9 rows of 2 cells. These are
+        // resource slot indices, not old C executable logic.
         let mut tools = [None; 18];
-        for (name, kind) in [
-            ("BRUSHtool", ToolKind::Brush),
-            ("ERASERtool", ToolKind::Erase),
-            ("LINEtool", ToolKind::Line),
-            ("RECTFRAMEtool", ToolKind::Rectangle),
-            ("RECTFILLtool", ToolKind::FillRectangle),
-            ("RNDRECTFRAMEtool", ToolKind::RoundRectangle),
-            ("RNDRECTFILLtool", ToolKind::FillRoundRectangle),
-            ("OVALFRAMEtool", ToolKind::Oval),
-            ("OVALFILLtool", ToolKind::FillOval),
-            ("ROLLERtool", ToolKind::Flood),
+        for (slot, kind) in [
+            (5, ToolKind::Erase),
+            (6, ToolKind::Flood),
+            (7, ToolKind::Brush),
+            (9, ToolKind::Line),
+            (10, ToolKind::Rectangle),
+            (11, ToolKind::FillRectangle),
+            (12, ToolKind::RoundRectangle),
+            (13, ToolKind::FillRoundRectangle),
+            (14, ToolKind::Oval),
+            (15, ToolKind::FillOval),
         ] {
-            let id = defs
-                .resolve(name)
-                .ok_or_else(|| format!("missing tool {name}"))? as usize;
-            if id >= tools.len() || tools[id].is_some() {
-                return Err("invalid tool id".into());
-            }
-            tools[id] = Some(kind);
+            tools[slot] = Some(kind);
         }
         Ok(Self {
             menu,
@@ -385,261 +373,177 @@ impl Editor {
 }
 
 #[cfg(feature = "original-pbrush")]
-pub mod original {
+pub mod raster {
     use super::*;
-    use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, sync::Mutex};
-    static SERIAL: Mutex<()> = Mutex::new(());
-    const WM_LBUTTONUP: i32 = 0x0202;
-    const WM_RBUTTONDOWN: i32 = 0x0204;
-    #[derive(Clone, Copy)]
-    enum Obj {
-        Pen(Option<(u32, i32)>),
-        Brush(Option<u32>),
+
+    fn index(image: &Bitmap, p: Point) -> Option<usize> {
+        (p.x >= 0 && p.y >= 0 && p.x < image.width as i32 && p.y < image.height as i32)
+            .then(|| p.y as usize * image.width as usize + p.x as usize)
     }
-    #[derive(Clone, Copy)]
-    struct Selection {
-        pen: u16,
-        brush: u16,
-        rop: i32,
-        bk_mode: i32,
-        pos: Point,
+
+    fn stamp(image: &mut Bitmap, p: Point, width: i32, color: u32) {
+        let l = (p.x - width / 2).max(0);
+        let t = (p.y - width / 2).max(0);
+        let r = (p.x - width / 2 + width).min(image.width as i32);
+        let b = (p.y - width / 2 + width).min(image.height as i32);
+        for y in t..b {
+            let row = y as usize * image.width as usize;
+            image.pixels[row + l as usize..row + r as usize].fill(color);
+        }
     }
-    struct Host {
-        image: Bitmap,
-        objects: BTreeMap<u16, Obj>,
-        current: Selection,
-        saved: Vec<Selection>,
-        next: u16,
-        end: Point,
-        shift: bool,
-        cancel: bool,
-        dirty: Vec<DrawRect>,
-        failed: bool,
+
+    // Integer line traversal touches every connected sample along the stroke.
+    fn stroke(image: &mut Bitmap, a: Point, b: Point, width: i32, color: u32) {
+        let (mut x, mut y) = (a.x, a.y);
+        let dx = (b.x - a.x).abs();
+        let dy = -(b.y - a.y).abs();
+        let sx = (b.x - a.x).signum();
+        let sy = (b.y - a.y).signum();
+        let mut err = dx + dy;
+        loop {
+            stamp(image, Point { x, y }, width, color);
+            if x == b.x && y == b.y {
+                break;
+            }
+            let e = 2 * err;
+            if e >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
     }
-    impl Host {
-        fn new(image: Bitmap, end: Point, shift: bool, cancel: bool) -> Self {
-            let objects = BTreeMap::from([
-                (1, Obj::Brush(None)),
-                (2, Obj::Pen(None)),
-                (3, Obj::Brush(Some(0xffffff))),
-                (4, Obj::Pen(Some((0, 1)))),
-            ]);
-            Self {
-                image,
-                objects,
-                current: Selection {
-                    pen: 4,
-                    brush: 3,
-                    rop: 13,
-                    bk_mode: 2,
-                    pos: Point::default(),
-                },
-                saved: vec![],
-                next: 5,
-                end,
-                shift,
-                cancel,
-                dirty: vec![],
-                failed: false,
+
+    fn constrained(start: Point, end: Point, line: bool) -> Point {
+        let (dx, dy) = (end.x - start.x, end.y - start.y);
+        let (ax, ay) = (dx.abs(), dy.abs());
+        if line {
+            // Select closest of the horizontal, vertical and diagonal axes.
+            // tan(22.5 degrees) ~= 0.4142 (no floating point required).
+            if ay * 1000 <= ax * 414 {
+                return Point {
+                    x: end.x,
+                    y: start.y,
+                };
+            }
+            if ax * 1000 <= ay * 414 {
+                return Point {
+                    x: start.x,
+                    y: end.y,
+                };
+            }
+            let n = (ax + ay) / 2;
+            Point {
+                x: start.x + dx.signum() * n,
+                y: start.y + dy.signum() * n,
+            }
+        } else {
+            let n = ax.max(ay);
+            Point {
+                x: start.x + if dx < 0 { -n } else { n },
+                y: start.y + if dy < 0 { -n } else { n },
             }
         }
-        fn create(&mut self, obj: Obj) -> u16 {
-            let id = self.next;
-            let Some(next) = id.checked_add(1) else {
-                self.failed = true;
-                return 0;
-            };
-            self.next = next;
-            self.objects.insert(id, obj);
-            id
+    }
+
+    fn bounds(start: Point, end: Point) -> DrawRect {
+        DrawRect::new(
+            start.x.min(end.x),
+            start.y.min(end.y),
+            start.x.max(end.x) + 1,
+            start.y.max(end.y) + 1,
+        )
+    }
+
+    fn ellipse_contains(rect: DrawRect, p: Point) -> bool {
+        let w = i64::from(rect.right - rect.left);
+        let h = i64::from(rect.bottom - rect.top);
+        let dx = i64::from(2 * p.x + 1 - rect.left - rect.right);
+        let dy = i64::from(2 * p.y + 1 - rect.top - rect.bottom);
+        dx * dx * h * h + dy * dy * w * w <= w * w * h * h
+    }
+
+    fn contains(rect: DrawRect, p: Point, kind: ToolKind, radius: i32) -> bool {
+        if p.x < rect.left || p.x >= rect.right || p.y < rect.top || p.y >= rect.bottom {
+            return false;
         }
-        fn brush(&self) -> Option<u32> {
-            match self.objects[&self.current.brush] {
-                Obj::Brush(c) => c,
-                _ => None,
-            }
-        }
-        fn pen(&self) -> Option<(u32, i32)> {
-            match self.objects[&self.current.pen] {
-                Obj::Pen(c) => c,
-                _ => None,
-            }
-        }
-        fn idx(&self, x: i32, y: i32) -> Option<usize> {
-            if x < 0 || y < 0 || x >= self.image.width as i32 || y >= self.image.height as i32 {
-                None
-            } else {
-                Some(y as usize * self.image.width as usize + x as usize)
-            }
-        }
-        fn put(&mut self, x: i32, y: i32, color: u32) {
-            if let Some(i) = self.idx(x, y) {
-                self.image.pixels[i] = color;
-            }
-        }
-        fn dot(&mut self, x: i32, y: i32, c: u32, w: i32) {
-            for yy in y - w / 2..y - w / 2 + w {
-                for xx in x - w / 2..x - w / 2 + w {
-                    self.put(xx, yy, c)
-                }
-            }
-        }
-        fn line(&mut self, a: Point, b: Point, include_end: bool) {
-            let Some((c, w)) = self.pen() else {
-                return;
-            };
-            let mut x = a.x;
-            let mut y = a.y;
-            let dx = (b.x - x).abs();
-            let sx = if x < b.x { 1 } else { -1 };
-            let dy = -(b.y - y).abs();
-            let sy = if y < b.y { 1 } else { -1 };
-            let mut err = dx + dy;
-            loop {
-                if x == b.x && y == b.y {
-                    if include_end {
-                        self.dot(x, y, c, w);
-                    }
-                    break;
-                }
-                self.dot(x, y, c, w);
-                let e = 2 * err;
-                if e >= dy {
-                    err += dy;
-                    x += sx;
-                }
-                if e <= dx {
-                    err += dx;
-                    y += sy;
-                }
-            }
-        }
-        fn shape(&mut self, r: DrawRect, kind: u8, oval: (i32, i32)) -> bool {
-            if r.left >= r.right || r.top >= r.bottom {
-                return true;
-            }
-            let pen = self.pen();
-            let brush = self.brush();
-            let inside = |r: DrawRect, x: i32, y: i32| {
-                if x < r.left || x >= r.right || y < r.top || y >= r.bottom {
-                    return false;
-                }
-                if kind == 0 {
+        match kind {
+            ToolKind::Oval | ToolKind::FillOval => ellipse_contains(rect, p),
+            ToolKind::RoundRectangle | ToolKind::FillRoundRectangle => {
+                let r = radius
+                    .min((rect.right - rect.left) / 2)
+                    .min((rect.bottom - rect.top) / 2);
+                if r <= 0 {
                     return true;
                 }
-                if kind == 1 {
-                    let ww = i64::from(r.right - r.left);
-                    let hh = i64::from(r.bottom - r.top);
-                    let dx = i64::from(2 * x + 1 - r.left - r.right);
-                    let dy = i64::from(2 * y + 1 - r.top - r.bottom);
-                    return dx * dx * hh * hh + dy * dy * ww * ww <= ww * ww * hh * hh;
-                }
-                let rx = oval.0.max(1).min(r.right - r.left);
-                let ry = oval.1.max(1).min(r.bottom - r.top);
-                let dx = (2 * x + 1).clamp(2 * r.left + rx, 2 * r.right - rx) - (2 * x + 1);
-                let dy = (2 * y + 1).clamp(2 * r.top + ry, 2 * r.bottom - ry) - (2 * y + 1);
-                let (dx, dy, rx, ry) = (i64::from(dx), i64::from(dy), i64::from(rx), i64::from(ry));
-                dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry
-            };
-            for y in r.top.max(0)..r.bottom.min(self.image.height as i32) {
-                for x in r.left.max(0)..r.right.min(self.image.width as i32) {
-                    if inside(r, x, y) {
-                        let edge = pen.is_some_and(|(_, w)| {
-                            !inside(
-                                DrawRect::new(r.left + w, r.top + w, r.right - w, r.bottom - w),
-                                x,
-                                y,
-                            )
-                        });
-                        if let Some(c) = if edge { pen.map(|v| v.0) } else { brush } {
-                            self.put(x, y, c);
-                        }
-                    }
-                }
+                // Straight edges with circular arcs at the four corners.
+                let x = 2 * p.x + 1;
+                let y = 2 * p.y + 1;
+                let cx = x.clamp(2 * (rect.left + r), 2 * (rect.right - r));
+                let cy = y.clamp(2 * (rect.top + r), 2 * (rect.bottom - r));
+                (x - cx).pow(2) + (y - cy).pow(2) <= (2 * r).pow(2)
             }
-            true
-        }
-        fn polygon(&mut self, p: &[Point], fill: bool) {
-            if p.len() < 2 {
-                return;
-            }
-            if fill {
-                if let Some(c) = self.brush() {
-                    let (l, r, t, b) = p.iter().fold(
-                        (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
-                        |(l, r, t, b), p| (l.min(p.x), r.max(p.x), t.min(p.y), b.max(p.y)),
-                    );
-                    for y in t.max(0)..b.min(self.image.height as i32) {
-                        for x in l.max(0)..r.min(self.image.width as i32) {
-                            let mut in_poly = false;
-                            let (xx, yy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-                            for i in 0..p.len() {
-                                let a = p[i];
-                                let b = p[(i + 1) % p.len()];
-                                let (ax, ay, bx, by) =
-                                    (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
-                                if (ay > yy) != (by > yy)
-                                    && xx < (bx - ax) * (yy - ay) / (by - ay) + ax
-                                {
-                                    in_poly = !in_poly;
-                                }
-                            }
-                            if in_poly {
-                                self.put(x, y, c);
-                            }
-                        }
-                    }
-                }
-            }
-            for w in p.windows(2) {
-                self.line(w[0], w[1], true);
-            }
-            if fill {
-                self.line(p[p.len() - 1], p[0], true);
-            }
-        }
-        fn flood(&mut self, x: i32, y: i32, target: u32) -> bool {
-            let Some(i) = self.idx(x, y) else {
-                return false;
-            };
-            let Some(color) = self.brush() else {
-                return false;
-            };
-            if self.image.pixels[i] != target || color == target {
-                return true;
-            }
-            self.image.pixels[i] = color;
-            let mut p = vec![(x, y)];
-            while let Some((x, y)) = p.pop() {
-                for (x, y) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
-                    if let Some(i) = self.idx(x, y) {
-                        if self.image.pixels[i] == target {
-                            self.image.pixels[i] = color;
-                            p.push((x, y));
-                        }
-                    }
-                }
-            }
-            true
+            _ => true,
         }
     }
-    thread_local! {static HOST:RefCell<Option<Host>>=const{RefCell::new(None)};}
-    fn with<R>(f: impl FnOnce(&mut Host) -> R) -> R {
-        HOST.with_borrow_mut(|s| f(s.as_mut().expect("Paintbrush callback outside native call")))
-    }
-    extern "C" {
-        fn pbrush_native_tool(
-            tool: i32,
-            width: i32,
-            palette: *const u32,
-            fg: i32,
-            bg: i32,
-            x: i32,
-            y: i32,
+
+    fn shape(image: &mut Bitmap, rect: DrawRect, kind: ToolKind, width: i32, color: u32) {
+        let inner = DrawRect::new(
+            rect.left + width,
+            rect.top + width,
+            rect.right - width,
+            rect.bottom - width,
         );
-        fn pbrush_native_brush(x1: i32, y1: i32, x2: i32, y2: i32, diameter: i32);
-        fn pbrush_native_tool_highlight(tool: i32);
+        let filled = matches!(
+            kind,
+            ToolKind::FillRectangle | ToolKind::FillRoundRectangle | ToolKind::FillOval
+        );
+        let radius = ((rect.right - rect.left).min(rect.bottom - rect.top) / 4).clamp(1, 16);
+        // Pixel-center inclusion creates closed, contiguous shape outlines;
+        // thick edges shrink the interior rather than drawing outside the box.
+        for y in rect.top.max(0)..rect.bottom.min(image.height as i32) {
+            for x in rect.left.max(0)..rect.right.min(image.width as i32) {
+                let p = Point { x, y };
+                if contains(rect, p, kind, radius)
+                    && (filled || !contains(inner, p, kind, (radius - width).max(0)))
+                {
+                    let i = index(image, p).expect("clipped canvas pixel");
+                    image.pixels[i] = color;
+                }
+            }
+        }
     }
+
+    fn flood(image: &mut Bitmap, start: Point, color: u32) {
+        let i = index(image, start).expect("validated seed");
+        let target = image.pixels[i];
+        if color == target {
+            return;
+        }
+        image.pixels[i] = color;
+        let mut pending = vec![start];
+        while let Some(p) = pending.pop() {
+            for next in [
+                Point { x: p.x - 1, y: p.y },
+                Point { x: p.x + 1, y: p.y },
+                Point { x: p.x, y: p.y - 1 },
+                Point { x: p.x, y: p.y + 1 },
+            ] {
+                if let Some(i) = index(image, next) {
+                    if image.pixels[i] == target {
+                        image.pixels[i] = color;
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Commit a native operation atomically. Cancellation/no-op never
+    /// replaces the one-step undo snapshot, dirty region or operation count.
     pub fn draw(
         editor: &mut Editor,
         r: &PaintResources,
@@ -651,392 +555,108 @@ pub mod original {
         let kind = r
             .tools
             .get(tool)
-            .and_then(|v| *v)
+            .copied()
+            .flatten()
             .ok_or("tool not implemented")?;
         if points.is_empty()
             || points.len() > 4096
             || points.iter().any(|&p| editor.pixel(p).is_none())
-            || editor.thickness == 0
-            || editor.thickness > 32
+            || !(1..=32).contains(&editor.thickness)
             || editor.foreground >= 28
             || editor.background >= 28
         {
             return Err("drawing input outside bounded canvas".into());
         }
-        let _serial = SERIAL.lock().map_err(|_| "paintbrush bridge lock")?;
+        if cancel {
+            return Ok(false);
+        }
         let previous = editor.canvas.pixels.clone();
         let start = points[0];
-        let end = *points.last().unwrap();
-        let image = Bitmap {
-            width: editor.canvas.width,
-            height: editor.canvas.height,
-            pixels: std::mem::take(&mut editor.canvas.pixels),
-        };
-        let mut h = Host::new(image, end, shift, cancel);
-        if matches!(kind, ToolKind::Brush | ToolKind::Erase) {
-            let index = if kind == ToolKind::Erase {
+        let mut end = *points.last().unwrap();
+        let color = r
+            .color(if kind == ToolKind::Erase {
                 editor.background
             } else {
                 editor.foreground
-            };
-            let brush = h.create(Obj::Brush(r.color(index)));
-            h.current.brush = brush;
-            h.current.pen = 2;
-        }
-        HOST.with_borrow_mut(|slot| *slot = Some(h));
-        unsafe {
-            if matches!(kind, ToolKind::Brush | ToolKind::Erase) {
-                if !cancel {
-                    let diameter = if kind == ToolKind::Erase {
-                        i32::from(editor.thickness) * 4
-                    } else {
-                        i32::from(editor.thickness)
-                    };
-                    if points.len() == 1 {
-                        pbrush_native_brush(start.x, start.y, start.x, start.y, diameter);
-                    } else {
-                        for p in points.windows(2) {
-                            pbrush_native_brush(p[0].x, p[0].y, p[1].x, p[1].y, diameter);
-                        }
-                    }
-                }
-            } else if kind != ToolKind::Flood || !cancel {
-                pbrush_native_tool(
-                    tool as i32,
-                    i32::from(editor.thickness),
-                    r.palette.as_ptr(),
-                    editor.foreground as i32,
-                    editor.background as i32,
-                    start.x,
-                    start.y,
-                );
-            }
-        }
-        let h = HOST.with_borrow_mut(|slot| slot.take().unwrap());
-        if h.failed || !h.saved.is_empty() {
-            editor.canvas.pixels = previous;
-            return Err("original drawing encountered unsupported GDI call".into());
-        }
-        let changed = h.image.pixels != previous;
-        editor.canvas = h.image;
-        if changed {
-            editor.undo = Some(previous);
-            editor.dirty = h.dirty;
-            editor.operations += 1;
-        }
-        Ok(changed)
-    }
-    pub fn highlight(bitmap: &Bitmap, tool: usize) -> Result<Bitmap, String> {
-        if tool >= 18 {
-            return Err("tool index".into());
-        }
-        let _s = SERIAL.lock().map_err(|_| "paintbrush bridge lock")?;
-        HOST.with_borrow_mut(|s| {
-            *s = Some(Host::new(bitmap.clone(), Point::default(), false, false))
-        });
-        unsafe { pbrush_native_tool_highlight(tool as i32) };
-        let s = HOST.with_borrow_mut(|s| s.take().unwrap());
-        if s.failed {
-            Err("toolbar original inversion failed".into())
-        } else {
-            Ok(s.image)
-        }
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_track(r: *mut DrawRect, flags: *mut u16) -> i32 {
-        if r.is_null() || flags.is_null() {
-            return WM_RBUTTONDOWN;
-        }
-        with(|s| {
-            unsafe {
-                (*r).right = s.end.x;
-                (*r).bottom = s.end.y;
-                *flags = if s.shift { 4 } else { 0 };
-            }
-            if s.cancel {
-                WM_RBUTTONDOWN
-            } else {
-                WM_LBUTTONUP
-            }
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_display(_w: u16) -> u16 {
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_save(_dc: u16) -> i32 {
-        with(|s| {
-            s.saved.push(s.current);
-            s.saved.len() as i32
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_restore(_dc: u16, id: i32) -> i32 {
-        with(|s| {
-            if id == -1 || id == s.saved.len() as i32 {
-                if let Some(v) = s.saved.pop() {
-                    s.current = v;
-                    1
+            })
+            .unwrap();
+        let width = i32::from(editor.thickness);
+        match kind {
+            ToolKind::Brush | ToolKind::Erase => {
+                let width = if kind == ToolKind::Erase {
+                    width * 4
                 } else {
-                    s.failed = true;
-                    0
-                }
-            } else {
-                s.failed = true;
-                0
-            }
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_window_rect(_w: u16, r: *mut DrawRect) -> i32 {
-        if r.is_null() {
-            return 0;
-        }
-        with(|s| unsafe { *r = DrawRect::new(0, 0, s.image.width as i32, s.image.height as i32) });
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_client_rect(w: u16, r: *mut DrawRect) -> i32 {
-        pbrush_host_window_rect(w, r)
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_set_brush_org(_dc: u16, _x: i32, _y: i32) -> u32 {
-        0
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_set_rop(_dc: u16, mode: i32) -> i32 {
-        with(|s| std::mem::replace(&mut s.current.rop, mode))
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_get_rop(_dc: u16) -> i32 {
-        with(|s| s.current.rop)
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_create_pen(style: i32, w: i32, c: u32) -> u16 {
-        with(|s| {
-            if style == 6 && (1..=32).contains(&w) {
-                s.create(Obj::Pen(Some((xrgb(c), w))))
-            } else {
-                s.failed = true;
-                0
-            }
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_create_brush(c: u32) -> u16 {
-        with(|s| s.create(Obj::Brush(Some(xrgb(c)))))
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_select(_dc: u16, h: u16) -> u16 {
-        with(|s| match s.objects.get(&h) {
-            Some(Obj::Brush(_)) => std::mem::replace(&mut s.current.brush, h),
-            Some(Obj::Pen(_)) => std::mem::replace(&mut s.current.pen, h),
-            None => {
-                s.failed = true;
-                0
-            }
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_stock(i: i32) -> u16 {
-        match i {
-            5 => 1,
-            8 => 2,
-            0 => 3,
-            _ => with(|s| {
-                s.failed = true;
-                0
-            }),
-        }
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_delete(h: u16) -> i32 {
-        with(|s| {
-            if h < 5 || s.current.brush == h || s.current.pen == h || s.objects.remove(&h).is_none()
-            {
-                s.failed = true;
-                0
-            } else {
-                1
-            }
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_release(_w: u16, _dc: u16) -> i32 {
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_bk_mode(_dc: u16, m: i32) -> i32 {
-        with(|s| std::mem::replace(&mut s.current.bk_mode, m))
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_rectangle(_dc: u16, l: i32, t: i32, r: i32, b: i32) -> i32 {
-        with(|s| i32::from(s.shape(DrawRect::new(l, t, r, b), 0, (0, 0))))
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_ellipse(_dc: u16, l: i32, t: i32, r: i32, b: i32) -> i32 {
-        with(|s| i32::from(s.shape(DrawRect::new(l, t, r, b), 1, (0, 0))))
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_round_rect(
-        _dc: u16,
-        l: i32,
-        t: i32,
-        r: i32,
-        b: i32,
-        x: i32,
-        y: i32,
-    ) -> i32 {
-        with(|s| i32::from(s.shape(DrawRect::new(l, t, r, b), 2, (x, y))))
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_move(_dc: u16, x: i32, y: i32) -> u32 {
-        with(|s| {
-            let p = std::mem::replace(&mut s.current.pos, Point { x, y });
-            (p.x as u16 as u32) | (p.y as u16 as u32) << 16
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_line(_dc: u16, x: i32, y: i32) -> i32 {
-        with(|s| {
-            let a = s.current.pos;
-            let b = Point { x, y };
-            s.line(a, b, false);
-            s.current.pos = b;
-            1
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_polygon(_dc: u16, p: *const Point, n: i32) -> i32 {
-        if p.is_null() || !(2..=16).contains(&n) {
-            return 0;
-        }
-        let pts = unsafe { std::slice::from_raw_parts(p, n as usize) };
-        with(|s| s.polygon(pts, true));
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_polyline(_dc: u16, p: *const Point, n: i32) -> i32 {
-        if p.is_null() || !(2..=16).contains(&n) {
-            return 0;
-        }
-        let pts = unsafe { std::slice::from_raw_parts(p, n as usize) };
-        with(|s| s.polygon(pts, false));
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_copy_rect(o: *mut DrawRect, p: *const DrawRect) -> i32 {
-        if o.is_null() || p.is_null() {
-            return 0;
-        }
-        unsafe {
-            *o = *p;
-        }
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_inflate(r: *mut DrawRect, x: i32, y: i32) -> i32 {
-        if r.is_null() {
-            return 0;
-        }
-        unsafe {
-            (*r).left -= x;
-            (*r).right += x;
-            (*r).top -= y;
-            (*r).bottom += y;
-        }
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_intersect(
-        o: *mut DrawRect,
-        a: *const DrawRect,
-        b: *const DrawRect,
-    ) -> i32 {
-        if o.is_null() || a.is_null() || b.is_null() {
-            return 0;
-        }
-        let (a, b) = unsafe { (*a, *b) };
-        let r = DrawRect::new(
-            a.left.max(b.left),
-            a.top.max(b.top),
-            a.right.min(b.right),
-            a.bottom.min(b.bottom),
-        );
-        unsafe {
-            *o = if r.left < r.right && r.top < r.bottom {
-                r
-            } else {
-                DrawRect::default()
-            }
-        };
-        i32::from(r.left < r.right && r.top < r.bottom)
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_window_org(_dc: u16, _x: i32, _y: i32) -> u32 {
-        0
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_lp_to_dp(_dc: u16, _p: *mut Point, _n: i32) -> i32 {
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_dirty(l: i32, t: i32, w: i32, h: i32) {
-        with(|s| {
-            let r = if (l | t | w | h) == 0 {
-                DrawRect::new(0, 0, s.image.width as i32, s.image.height as i32)
-            } else {
-                DrawRect::new(l, t, l + w, t + h)
-            };
-            s.dirty.push(r);
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_message(_id: i32, _p: *const c_void, _flags: i32) {
-        with(|s| s.failed = true)
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_pixel(_dc: u16, x: i32, y: i32) -> u32 {
-        with(|s| {
-            s.idx(x, y)
-                .map(|i| xrgb(s.image.pixels[i]))
-                .unwrap_or(u32::MAX)
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_flood(_dc: u16, x: i32, y: i32, c: u32, style: u16) -> i32 {
-        with(|s| {
-            if style == 1 {
-                i32::from(s.flood(x, y, xrgb(c)))
-            } else {
-                s.failed = true;
-                0
-            }
-        })
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_load_cursor(_h: u16, _id: i32) -> u16 {
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_set_cursor(_h: u16) -> u16 {
-        1
-    }
-    #[no_mangle]
-    extern "C" fn pbrush_host_invert_rect(_dc: u16, r: *const DrawRect) -> i32 {
-        if r.is_null() {
-            return 0;
-        }
-        let r = unsafe { *r };
-        with(|s| {
-            for y in r.top.max(0)..r.bottom.min(s.image.height as i32) {
-                for x in r.left.max(0)..r.right.min(s.image.width as i32) {
-                    let i = s.idx(x, y).unwrap();
-                    s.image.pixels[i] ^= 0xffffff;
+                    width
+                };
+                stamp(&mut editor.canvas, start, width, color);
+                for pair in points.windows(2) {
+                    stroke(&mut editor.canvas, pair[0], pair[1], width, color);
                 }
             }
-        });
-        1
+            ToolKind::Flood => flood(&mut editor.canvas, start, color),
+            ToolKind::Line => {
+                if shift {
+                    end = constrained(start, end, true);
+                }
+                // The snapped endpoint may extend outside the raster; clip it.
+                end.x = end.x.clamp(0, editor.canvas.width as i32 - 1);
+                end.y = end.y.clamp(0, editor.canvas.height as i32 - 1);
+                stroke(&mut editor.canvas, start, end, width, color);
+            }
+            _ => {
+                if shift {
+                    end = constrained(start, end, false);
+                }
+                shape(&mut editor.canvas, bounds(start, end), kind, width, color);
+            }
+        }
+        let mut dirty = None::<DrawRect>;
+        for (i, (&before, &after)) in previous.iter().zip(&editor.canvas.pixels).enumerate() {
+            if before != after {
+                let x = (i % editor.canvas.width as usize) as i32;
+                let y = (i / editor.canvas.width as usize) as i32;
+                dirty = Some(match dirty {
+                    Some(d) => DrawRect::new(
+                        d.left.min(x),
+                        d.top.min(y),
+                        d.right.max(x + 1),
+                        d.bottom.max(y + 1),
+                    ),
+                    None => DrawRect::new(x, y, x + 1, y + 1),
+                });
+            }
+        }
+        if let Some(rect) = dirty {
+            editor.undo = Some(previous);
+            editor.dirty = vec![rect];
+            editor.operations = editor.operations.saturating_add(1);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Invert only the selected cell of the original two-column toolbar.
+    pub fn highlight(bitmap: &Bitmap, tool: usize) -> Result<Bitmap, String> {
+        if tool >= 18
+            || bitmap.width < 2
+            || bitmap.height < 9
+            || bitmap.pixels.len() != bitmap.width as usize * bitmap.height as usize
+        {
+            return Err("invalid toolbar bitmap/tool index".into());
+        }
+        let col = tool as u32 % 2;
+        let row = tool as u32 / 2;
+        let x0 = col * bitmap.width / 2;
+        let x1 = (col + 1) * bitmap.width / 2;
+        let y0 = row * bitmap.height / 9;
+        let y1 = (row + 1) * bitmap.height / 9;
+        let mut result = bitmap.clone();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                result.pixels[(y * bitmap.width + x) as usize] ^= 0xffffff;
+            }
+        }
+        Ok(result)
     }
 }

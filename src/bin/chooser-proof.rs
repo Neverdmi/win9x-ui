@@ -11,6 +11,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ids = ChooserIds::from_headers(&Defines::read(&paths[0])?, &Defines::read(&paths[1])?)
         .ok_or("missing control identifiers")?;
     proof(ids)?;
-    println!("ORIGINAL_CHOOSER_HANDLER_PROOF_OK (3 scenarios; external native C object)");
+    println!("RUST_CHOOSER_HANDLER_PROOF_OK (3 scenarios; independent state machine)");
     Ok(())
 }

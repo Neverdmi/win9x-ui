@@ -1,9 +1,8 @@
-//! Native host for original Klondike game rules, deck/deal/move state and card assets.
+//! Independent native Rust Klondike rules with the historic card assets.
 use std::{
     collections::BTreeMap,
     error::Error,
     path::Path,
-    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 use win31_linux::{
@@ -17,19 +16,6 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-extern "C" {
-    fn sol_start(seed: u32, deal: i32) -> i32;
-    fn sol_count(col: i32) -> i32;
-    fn sol_card(col: i32, i: i32) -> i32;
-    fn sol_stock() -> i32;
-    fn sol_flip(col: i32) -> i32;
-    fn sol_move(src: i32, i: i32, dst: i32) -> i32;
-    fn sol_won() -> i32;
-    fn sol_repeats() -> i32;
-    fn sol_fixture_winnable();
-    fn sol_fixture_tableau();
-}
-static SERIAL: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Card {
     pub id: u8,
@@ -57,63 +43,170 @@ impl Snapshot {
         n == 52 && counts.iter().all(|n| *n == 1)
     }
 }
+/// Columns: stock, waste, four foundations, then seven tableau piles.
 pub struct Game {
-    _guard: std::sync::MutexGuard<'static, ()>,
     deal: i32,
+    columns: Vec<Vec<Card>>,
+    repeats: i32,
 }
 impl Game {
     pub fn new(seed: u32, deal: i32) -> Result<Self> {
-        let guard = SERIAL.lock().unwrap();
+        if deal != 1 && deal != 3 {
+            return Err("draw count must be 1 or 3".into());
+        }
         let mut g = Self {
-            _guard: guard,
             deal,
+            columns: vec![vec![]; 13],
+            repeats: 0,
         };
         g.reset(seed)?;
         Ok(g)
     }
     pub fn reset(&mut self, seed: u32) -> Result<()> {
-        if unsafe { sol_start(seed, self.deal) } == 0 {
-            return Err("original KlondDeal failed".into());
+        self.columns = vec![vec![]; 13];
+        self.repeats = 0;
+        let mut rng = u64::from(seed); // SplitMix64, deterministic even for seed zero.
+        let mut deck: Vec<u8> = (0..52).collect();
+        for i in (1..deck.len()).rev() {
+            rng = rng.wrapping_add(0x9e3779b97f4a7c15);
+            let z = (rng ^ (rng >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            let j = ((z ^ (z >> 31)) % (i as u64 + 1)) as usize;
+            deck.swap(i, j);
         }
+        for row in 0..7 {
+            for col in row..7 {
+                self.columns[col + 6].push(Card {
+                    id: deck.pop().unwrap(),
+                    up: row == col,
+                });
+            }
+        }
+        self.columns[0] = deck.into_iter().map(|id| Card { id, up: false }).collect();
         if !self.snapshot().invariant() {
-            return Err("original card invariant".into());
+            return Err("card invariant".into());
         }
         Ok(())
     }
     pub fn snapshot(&self) -> Snapshot {
-        let columns = (0..13)
-            .map(|n| {
-                let count = unsafe { sol_count(n) };
-                assert!((0..=52).contains(&count));
-                (0..count)
-                    .map(|i| {
-                        let c = unsafe { sol_card(n, i) };
-                        assert!(c >= 0);
-                        Card {
-                            id: (c & 255) as u8,
-                            up: c & 256 != 0,
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
         Snapshot {
-            columns,
-            won: unsafe { sol_won() != 0 },
-            repeats: unsafe { sol_repeats() },
+            columns: self.columns.clone(),
+            won: self.columns[2..6].iter().all(|c| c.len() == 13),
+            repeats: self.repeats,
         }
     }
     pub fn stock(&mut self) -> bool {
-        unsafe { sol_stock() != 0 }
+        if self.columns[0].is_empty() {
+            if self.columns[1].is_empty() {
+                return false;
+            }
+            self.columns[0] = self.columns[1]
+                .drain(..)
+                .rev()
+                .map(|mut c| {
+                    c.up = false;
+                    c
+                })
+                .collect();
+            self.repeats = self.repeats.saturating_add(1);
+        } else {
+            for _ in 0..self.deal {
+                if let Some(mut c) = self.columns[0].pop() {
+                    c.up = true;
+                    self.columns[1].push(c);
+                } else {
+                    break;
+                }
+            }
+        }
+        true
     }
     pub fn flip(&mut self, col: usize) -> bool {
-        col < 13 && unsafe { sol_flip(col as i32) != 0 }
+        if !(6..13).contains(&col) {
+            return false;
+        }
+        if let Some(c) = self.columns[col].last_mut() {
+            if !c.up {
+                c.up = true;
+                return true;
+            }
+        }
+        false
+    }
+    fn rank(c: Card) -> u8 {
+        c.id / 4
+    }
+    fn suit(c: Card) -> u8 {
+        c.id % 4
+    }
+    fn red(c: Card) -> bool {
+        matches!(Self::suit(c), 1 | 2)
+    }
+    fn descending(a: Card, b: Card) -> bool {
+        Self::rank(a) == Self::rank(b) + 1 && Self::red(a) != Self::red(b)
     }
     pub fn move_cards(&mut self, src: usize, i: usize, dst: usize) -> bool {
-        src < 13 && dst < 13 && i < 52 && unsafe { sol_move(src as i32, i as i32, dst as i32) != 0 }
+        if src == dst || src == 0 || dst < 2 || src >= 13 || dst >= 13 {
+            return false;
+        }
+        let source = &self.columns[src];
+        let Some(moving) = source.get(i..).filter(|m| !m.is_empty()) else {
+            return false;
+        };
+        if moving.iter().any(|c| !c.up)
+            || (src < 6 && moving.len() != 1)
+            || moving.windows(2).any(|p| !Self::descending(p[0], p[1]))
+        {
+            return false;
+        }
+        let c = moving[0];
+        let target = &self.columns[dst];
+        let legal = if dst < 6 {
+            moving.len() == 1
+                && match target.last() {
+                    Some(&top) => {
+                        Self::suit(top) == Self::suit(c) && Self::rank(top) + 1 == Self::rank(c)
+                    }
+                    None => Self::rank(c) == 0,
+                }
+        } else {
+            match target.last() {
+                Some(&top) => top.up && Self::descending(top, c),
+                None => Self::rank(c) == 12,
+            }
+        };
+        if !legal {
+            return false;
+        }
+        let moving = self.columns[src].split_off(i);
+        self.columns[dst].extend(moving);
+        true
     }
     pub fn deal_count(&self) -> i32 {
         self.deal
+    }
+    fn fixture_tableau(&mut self) {
+        self.columns = vec![vec![]; 13];
+        self.columns[6].push(Card { id: 48, up: true }); // black king
+        self.columns[7].push(Card { id: 49, up: true }); // red king rejects red queen
+        self.columns[10].push(Card { id: 45, up: true });
+        self.columns[0] = (0..52)
+            .filter(|id| ![48, 49, 45].contains(id))
+            .map(|id| Card { id, up: false })
+            .collect();
+    }
+    fn fixture_winnable(&mut self) {
+        self.columns = vec![vec![]; 13];
+        for suit in 0..4 {
+            self.columns[2 + suit].extend((0..12).map(|rank| Card {
+                id: (rank * 4 + suit) as u8,
+                up: true,
+            }));
+            self.columns[6 + suit].push(Card {
+                id: (48 + suit) as u8,
+                up: true,
+            });
+        }
     }
 }
 pub fn proof() -> Result<()> {
@@ -143,17 +236,13 @@ pub fn proof() -> Result<()> {
     assert_eq!(s.columns[0].len(), 24);
     assert_eq!(s.columns[1].len(), 0);
     assert_eq!(s.repeats, 1);
-    unsafe {
-        sol_fixture_tableau();
-    }
+    g.fixture_tableau();
     assert!(g.snapshot().invariant());
     assert!(!g.move_cards(10, 0, 7));
     assert!(g.move_cards(10, 0, 6));
     assert!(g.snapshot().invariant());
     assert_eq!(g.snapshot().columns[6].len(), 2);
-    unsafe {
-        sol_fixture_winnable();
-    }
+    g.fixture_winnable();
     assert!(!g.snapshot().won);
     assert!(!g.move_cards(6, 0, 3));
     for i in 0..4 {
@@ -166,7 +255,7 @@ pub fn proof() -> Result<()> {
     let mut g = Game::new(1234, 1)?;
     assert!(g.stock());
     assert_eq!(g.snapshot().columns[1].len(), 1);
-    println!("SOLITAIRE_ORIGINAL_RULES_OK deal52 stock3 recycle tableau_invalid_valid foundation_invalid_valid won52 stock1");
+    println!("SOLITAIRE_RUST_RULES_OK deal52 stock3 recycle tableau_invalid_valid foundation_invalid_valid won52 stock1");
     Ok(())
 }
 pub struct Assets {
@@ -529,7 +618,7 @@ pub fn run(root: &Path, seed: Option<u32>, deal: i32, smoke: bool) -> Result<()>
             return Err("original card display proof failed".into());
         }
         println!(
-            "SOLITAIRE_ORIGINAL_X11_OK cards={} backs={} stock={} waste={} image_changed=true",
+            "SOLITAIRE_RUST_X11_OK cards={} backs={} stock={} waste={} image_changed=true",
             pix.faces.len(),
             pix.backs.len(),
             game.snapshot().columns[0].len(),

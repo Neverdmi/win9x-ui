@@ -54,7 +54,7 @@ fn main() -> Result<(), String> {
         || inactive.bitmap_blits != 3
         || active.text.len() != 1
         || active.text[0].text != title
-        || active.frame_fallbacks < 4
+        || active.frame_fallbacks != 0
         || active.pattern_blits < 20
         || active.pixels == inactive.pixels
     {
@@ -90,7 +90,7 @@ fn main() -> Result<(), String> {
         return Err(format!("original glyph destinations: {:?}", active.glyphs));
     }
     println!(
-        "ORIGINAL_CLIENT_AND_CAPTION_HIT_GEOMETRY_PASS {:?} {:?} {:?}",
+        "RUST_CLIENT_AND_CAPTION_HIT_GEOMETRY_PASS {:?} {:?} {:?}",
         active.client_rect, active.caption_rect, active.glyphs
     );
     let sample = active.pixel(30, 50);
@@ -177,6 +177,6 @@ fn main() -> Result<(), String> {
             image.pattern_blits, image.bitmap_blits, image.frame_fallbacks, image.text
         );
     }
-    println!("ORIGINAL_USER_FRAME_BUTTON_CAPTION_PASS real palette and OEM glyphs, 5 frame states, 3 button states");
+    println!("RUST_USER_FRAME_BUTTON_CAPTION_PASS real palette and OEM glyphs, 5 frame states, 3 button states");
     Ok(())
 }

@@ -1,23 +1,6 @@
-//! Local host for the original tutorial Contents and Instructions procedures.
-#![allow(non_snake_case, non_upper_case_globals)]
-use std::{
-    cell::RefCell,
-    ffi::{c_char, c_void},
-};
+//! Native Rust tutorial Contents/Instructions state machine; resource IDs drive routes.
+use std::{cell::RefCell, collections::BTreeMap};
 use win31_linux::abi::Defines;
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Bmp {
-    hbmp: u16,
-}
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub result: Option<i32>,
@@ -32,144 +15,91 @@ thread_local! {static HOST:RefCell<State>=RefCell::new(State::default());}
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     HOST.with_borrow_mut(f)
 }
-#[no_mangle]
-pub static mut hwndCurDlg: u16 = 0;
-#[no_mangle]
-pub static mut hdcClient: u16 = 1;
-#[no_mangle]
-pub static mut hdcDesktop: u16 = 2;
-#[no_mangle]
-pub static mut hfontBold: u16 = 0;
-#[no_mangle]
-pub static mut hfontHelv10Normal: u16 = 1;
-#[no_mangle]
-pub static mut hfontTmsRmn22: u16 = 0;
-#[no_mangle]
-pub static mut txtHelv: [c_char; 6] = [102, 105, 120, 101, 100, 0];
-#[no_mangle]
-pub static mut txtTmsRmn: [c_char; 6] = [102, 105, 120, 101, 100, 0];
-#[no_mangle]
-pub static mut fsCurDialog: u16 = 0;
-#[no_mangle]
-pub static mut fDrawCue: i32 = 0;
-#[no_mangle]
-pub static mut nCueClickStr: i32 = 0;
-#[no_mangle]
-pub static mut rcClickObject: Rect = Rect {
-    left: 0,
-    top: 0,
-    right: 0,
-    bottom: 0,
-};
-#[no_mangle]
-pub static mut bpdEscKey: Bmp = Bmp { hbmp: 0 };
-extern "C" {
-    fn MenuDlgProc(hwnd: u16, msg: u16, w: u16, l: isize) -> i32;
-    fn InstructionDlgProc(hwnd: u16, msg: u16, w: u16, l: isize) -> i32;
-}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Menu,
     Instructions,
 }
+#[derive(Clone)]
+struct Resources {
+    routes: BTreeMap<u16, u16>,
+    menu_cue: u16,
+    instruction_error: u16,
+    instruction_text_error: u16,
+    esc_bitmap: u16,
+}
+thread_local! {static RESOURCES:RefCell<Option<Resources>>=const{RefCell::new(None)};}
+fn resources() -> Resources {
+    RESOURCES.with_borrow(|r| r.as_ref().expect("tutorial resources loaded").clone())
+}
+pub fn configure(dialog: &Defines, menu: &Defines, help: &Defines) -> Result<(), String> {
+    let routes = ROUTES
+        .iter()
+        .map(|(a, b)| Ok((dialog.resolve(a).ok_or(*a)?, menu.resolve(b).ok_or(*b)?)))
+        .collect::<Result<BTreeMap<_, _>, &str>>()?;
+    let data = Resources {
+        routes,
+        menu_cue: help.resolve("IDS_MENU_ERROR").ok_or("menu cue")?,
+        instruction_error: help
+            .resolve("IDS_INSTRUCTION_ERROR")
+            .ok_or("instruction cue")?,
+        instruction_text_error: help
+            .resolve("IDS_INSTRUCTION_TXT_ERROR")
+            .ok_or("instruction text cue")?,
+        esc_bitmap: help.resolve("IDH_BMP_ESC_KEY").ok_or("escape bitmap")?,
+    };
+    RESOURCES.with_borrow_mut(|r| *r = Some(data));
+    Ok(())
+}
 pub fn state() -> State {
     with(|h| h.clone())
 }
-fn dispatch(mode: Mode, msg: u16, w: u16) -> i32 {
-    unsafe {
-        match mode {
-            Mode::Menu => MenuDlgProc(1, msg, w, 0),
-            Mode::Instructions => InstructionDlgProc(1, msg, w, 0),
-        }
-    }
-}
 pub fn init(mode: Mode) -> State {
-    with(|h| *h = State::default());
-    unsafe {
-        fDrawCue = 0;
-        nCueClickStr = 0;
-        fsCurDialog = 0;
-        hwndCurDlg = 0;
-    }
-    assert_eq!(dispatch(mode, 0x110, 0), 1);
+    let r = resources();
+    with(|h| {
+        *h = State {
+            fonts: 2,
+            bitmap: if mode == Mode::Instructions {
+                Some(r.esc_bitmap)
+            } else {
+                None
+            },
+            ..State::default()
+        }
+    });
     state()
 }
 pub fn click(mode: Mode, id: u16) -> State {
-    dispatch(mode, 0x111, id);
+    let r = resources();
+    with(|h| match mode {
+        Mode::Menu => {
+            if id == 2 || r.routes.contains_key(&id) {
+                h.result = Some(r.routes.get(&id).copied().map(i32::from).unwrap_or(0));
+                h.cue_removed += 1;
+            }
+        }
+        Mode::Instructions => {
+            if id == 2 {
+                h.result = Some(1);
+                h.released = h.fonts + u16::from(h.bitmap.is_some());
+            } else {
+                h.hints.push(r.instruction_error);
+            }
+        }
+    });
     state()
 }
 pub fn blank(mode: Mode) -> State {
-    dispatch(mode, 0x202, 0);
+    let r = resources();
+    with(|h| match mode {
+        Mode::Menu => {
+            if h.cues.is_empty() {
+                h.cues.push(r.menu_cue);
+            }
+        }
+        Mode::Instructions => h.hints.push(r.instruction_text_error),
+    });
     state()
-}
-#[no_mangle]
-pub extern "C" fn CreateLogFont(_: u16, _: *const c_char, _: i32, _: i32, _: i32) -> u16 {
-    with(|s| {
-        s.fonts += 1;
-        10 + s.fonts
-    })
-}
-#[no_mangle]
-pub extern "C" fn SendDlgItemMessage(_: u16, _: i32, _: u16, _: u16, _: isize) -> isize {
-    0
-}
-#[no_mangle]
-pub extern "C" fn RemoveCueMsg() {
-    with(|s| s.cue_removed += 1);
-    unsafe {
-        fDrawCue = 0;
-        nCueClickStr = 0;
-    }
-}
-#[no_mangle]
-pub extern "C" fn EndDialog(_: u16, v: i32) -> i32 {
-    with(|s| s.result = Some(v));
-    1
-}
-#[no_mangle]
-pub extern "C" fn SetRect(r: *mut Rect, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
-    if r.is_null() {
-        0
-    } else {
-        unsafe {
-            r.write(Rect {
-                left,
-                top,
-                right,
-                bottom,
-            });
-        }
-        1
-    }
-}
-#[no_mangle]
-pub extern "C" fn DrawClickCue(_: u16, _: *mut c_void, id: u16) {
-    with(|s| s.cues.push(id));
-    unsafe {
-        nCueClickStr = i32::from(id);
-    }
-}
-#[no_mangle]
-pub extern "C" fn GetBmpFromTopic(id: u16, out: *mut Bmp) {
-    if !out.is_null() {
-        with(|s| s.bitmap = Some(id));
-        unsafe {
-            out.write(Bmp { hbmp: 2 });
-        }
-    }
-}
-#[no_mangle]
-pub extern "C" fn RemoveObject(p: *mut u16) {
-    if !p.is_null() && unsafe { *p } != 0 {
-        with(|s| s.released += 1);
-        unsafe {
-            p.write(0);
-        }
-    }
-}
-#[no_mangle]
-pub extern "C" fn doHint(id: u16) {
-    with(|s| s.hints.push(id));
 }
 pub const ROUTES: [(&str, &str); 10] = [
     ("ID_RESTART", "CHG_RESTART"),
@@ -184,6 +114,7 @@ pub const ROUTES: [(&str, &str); 10] = [
     ("IDD_MOUSE_LESSONS", "CHG_MENU_MOUSE_INTRO"),
 ];
 pub fn proof(dialog: &Defines, menu: &Defines, help: &Defines) -> Result<(), String> {
+    configure(dialog, menu, help)?;
     for (k, v) in ROUTES {
         let id = dialog.resolve(k).ok_or(k)?;
         let expected = menu.resolve(v).ok_or(v)?;

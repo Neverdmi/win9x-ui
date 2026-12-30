@@ -1,6 +1,5 @@
-//! Native host callbacks for the original File Manager display-options dialog.
+//! Native File Manager display-options dialog with original resource geometry.
 use super::{keysyms, Dta, Ui, R};
-use std::cell::RefCell;
 use std::path::Path;
 use win31_linux::abi::Defines;
 use win31_linux::dialog::{read_dialog, Dialog};
@@ -9,15 +8,6 @@ use x11rb::connection::Connection;
 
 use x11rb::protocol::Event;
 
-const WM_INITDIALOG: u16 = 0x0110;
-const WM_COMMAND: u16 = 0x0111;
-const WM_MDIGETACTIVE: u16 = 0x0229;
-const MDI: u16 = 1;
-const ACTIVE: u16 = 2;
-const DIRECTORY: u16 = 3;
-const SEARCH: u16 = 4;
-const DIALOG: u16 = 5;
-const HELP_MESSAGE: u16 = 0xc123;
 const IDOK: u16 = 1;
 const IDCANCEL: u16 = 2;
 
@@ -27,9 +17,6 @@ pub struct ViewIds {
     bits: [u16; 4],
     plus: u16,
     help: u16,
-    gww: u16,
-    cd: u16,
-    fs: u16,
     pub readonly: u16,
     pub hidden: u16,
     pub dir: u16,
@@ -41,27 +28,6 @@ impl ViewIds {
         let val = |d: &Defines, key: &str| -> R<u16> {
             d.resolve(key)
                 .ok_or_else(|| format!("missing {key}").into())
-        };
-        let header = std::fs::read_to_string(source.join("WINFILE.H"))?;
-        let expression = header
-            .lines()
-            .find_map(|line| {
-                let mut it = line.split_whitespace();
-                if it.next() == Some("#define") && it.next() == Some("FS_CHANGEDISPLAY") {
-                    Some(it.collect::<String>())
-                } else {
-                    None
-                }
-            })
-            .ok_or("missing FS_CHANGEDISPLAY")?;
-        let delta = expression
-            .strip_prefix("(WM_USER+")
-            .and_then(|x| x.strip_suffix(')'))
-            .ok_or("unsupported FS_CHANGEDISPLAY")?;
-        let n = if let Some(h) = delta.strip_prefix("0x") {
-            u16::from_str_radix(h, 16)?
-        } else {
-            delta.parse::<u16>()?
         };
         let out = Self {
             controls: [
@@ -78,9 +44,6 @@ impl ViewIds {
             ],
             plus: val(&a, "VIEW_PLUSES")?,
             help: val(&b, "IDD_HELP")?,
-            gww: val(&a, "GWW_VIEW")?,
-            cd: val(&a, "CD_VIEW")?,
-            fs: 0x400u16.checked_add(n).ok_or("message overflow")?,
             readonly: val(&a, "ATTR_READONLY")?,
             hidden: val(&a, "ATTR_HIDDEN")?,
             dir: val(&a, "ATTR_DIR")?,
@@ -178,179 +141,46 @@ struct Host {
     ids: ViewIds,
     view: u16,
     checked: [bool; 4],
-    search: bool,
     done: Option<bool>,
     refresh: u32,
     help: u32,
-    invalid: bool,
-}
-std::thread_local! {
-    static HOST: RefCell<Option<Host>>=const{RefCell::new(None)};
-}
-extern "C" {
-    fn OtherDlgProc(hdlg: u16, msg: u16, wparam: u16, lparam: i32) -> i32;
-}
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static hwndMDIClient: u16 = MDI;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static hwndSearch: u16 = SEARCH;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static wHelpMessage: u16 = HELP_MESSAGE;
-
-fn host<T>(default: T, f: impl FnOnce(&mut Host) -> T) -> T {
-    HOST.with(|cell| match cell.borrow_mut().as_mut() {
-        Some(h) => f(h),
-        None => default,
-    })
-}
-#[no_mangle]
-extern "C" fn SendMessage(hwnd: u16, msg: u16, wp: u16, lp: i32) -> i32 {
-    host(0, |h| {
-        if hwnd == MDI && msg == WM_MDIGETACTIVE && wp == 0 && lp == 0 {
-            return i32::from(if h.search { SEARCH } else { ACTIVE });
-        }
-        if msg == h.ids.fs && wp == h.ids.cd && h.done == Some(true) {
-            if !h.search && hwnd == DIRECTORY && (0..=65535).contains(&lp) {
-                h.view = lp as u16;
-                h.refresh += 1;
-                return 1;
-            }
-            if h.search && hwnd == SEARCH && lp == 0 {
-                h.refresh += 1;
-                return 1;
-            }
-        }
-        h.invalid = true;
-        0
-    })
-}
-#[no_mangle]
-extern "C" fn GetWindowWord(hwnd: u16, index: u16) -> u16 {
-    host(0, |h| {
-        if hwnd == (if h.search { SEARCH } else { ACTIVE }) && index == h.ids.gww {
-            h.view
-        } else {
-            h.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn SetWindowWord(hwnd: u16, index: u16, val: u16) -> u16 {
-    host(0, |h| {
-        if h.search && hwnd == SEARCH && index == h.ids.gww && h.done == Some(true) {
-            let old = h.view;
-            h.view = val;
-            old
-        } else {
-            h.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn CheckDlgButton(hwnd: u16, id: u16, val: u16) -> i32 {
-    host(0, |h| {
-        if hwnd == DIALOG {
-            if let Some(i) = h.ids.controls.iter().position(|&v| v == id) {
-                h.checked[i] = val != 0;
-                return 1;
-            }
-        }
-        h.invalid = true;
-        0
-    })
-}
-#[no_mangle]
-extern "C" fn IsDlgButtonChecked(hwnd: u16, id: u16) -> u16 {
-    host(0, |h| {
-        if hwnd == DIALOG {
-            if let Some(i) = h.ids.controls.iter().position(|&v| v == id) {
-                return u16::from(h.checked[i]);
-            }
-        }
-        h.invalid = true;
-        0
-    })
-}
-#[no_mangle]
-extern "C" fn EndDialog(hwnd: u16, result: i32) -> i32 {
-    host(0, |h| {
-        if hwnd == DIALOG && h.done.is_none() {
-            h.done = Some(result != 0);
-            1
-        } else {
-            h.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn HasDirWindow(hwnd: u16) -> u16 {
-    host(0, |h| {
-        if !h.search && hwnd == ACTIVE {
-            DIRECTORY
-        } else if h.search && hwnd == SEARCH {
-            0
-        } else {
-            h.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn WFHelp(hwnd: u16) {
-    host((), |h| {
-        if hwnd == DIALOG {
-            h.help += 1;
-        } else {
-            h.invalid = true;
-        }
-    });
 }
 impl Host {
-    fn init(ids: ViewIds, view: u16, search: bool) -> R<Self> {
-        let mut h = Self {
+    fn init(ids: ViewIds, view: u16, _search: bool) -> R<Self> {
+        Ok(Self {
             ids,
             view,
-            checked: [false; 4],
-            search,
+            checked: ids.options(view),
             done: None,
             refresh: 0,
             help: 0,
-            invalid: false,
-        };
-        h.call(WM_INITDIALOG, 0)?;
-        Ok(h)
-    }
-    fn call(&mut self, msg: u16, wp: u16) -> R<()> {
-        if self.done.is_some() {
-            return Err("dialog already closed".into());
-        }
-        HOST.with(|c| {
-            if c.borrow().is_some() {
-                return Err("dialog host reentrant call".into());
-            }
-            *c.borrow_mut() = Some(*self);
-            unsafe {
-                OtherDlgProc(DIALOG, msg, wp, 0);
-            }
-            *self = c.borrow_mut().take().ok_or("missing dialog state")?;
-            if self.invalid {
-                return Err("unexpected original handler callback".into());
-            }
-            Ok(())
         })
     }
     fn click(&mut self, id: u16) -> R<()> {
-        // BS_AUTOCHECKBOX is mutated by USER before WM_COMMAND.
+        if self.done.is_some() {
+            return Err("dialog already closed".into());
+        }
         if let Some(i) = self.ids.controls.iter().position(|&v| v == id) {
             self.checked[i] = !self.checked[i];
+        } else if id == IDOK {
+            self.view = self.ids.names_only(self.view)
+                | self
+                    .ids
+                    .bits
+                    .iter()
+                    .zip(self.checked)
+                    .filter(|(_, yes)| *yes)
+                    .fold(0, |v, (b, _)| v | b);
+            self.done = Some(true);
+            self.refresh += 1;
+        } else if id == IDCANCEL {
+            self.done = Some(false);
+        } else if id == self.ids.help {
+            self.help += 1;
+        } else {
+            return Err("unknown dialog control".into());
         }
-        self.call(WM_COMMAND, id)
+        Ok(())
     }
 }
 pub fn proof(ids: ViewIds) -> R<()> {
@@ -557,7 +387,7 @@ pub fn show(source: &Path, parent: u32, ids: ViewIds, view: u16) -> R<u16> {
         }
     }
     // Dropping this separate X11 connection destroys its own dialog window.
-    // Apply only if the unchanged C handler issued the change-display callback.
+    // Apply only after explicit confirmation and a successful state update.
     match h.done {
         Some(true) if h.refresh == 1 => {
             println!("WINFILE_OTHERDLG_APPLY {} {}", view, h.view);

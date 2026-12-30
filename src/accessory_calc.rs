@@ -1,115 +1,7 @@
-//! A bounded native Rust host for original Calculator command and arithmetic routines.
-#![allow(non_snake_case, non_upper_case_globals)]
+//! Independent Rust calculator engine and historic resources.
 use std::error::Error;
-use std::{
-    collections::BTreeMap,
-    ffi::{c_char, CStr, CString},
-    path::Path,
-    sync::Mutex,
-};
+use std::{ffi::CString, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-#[no_mangle]
-pub static mut hgWnd: i32 = 1;
-#[no_mangle]
-pub static mut hStatBox: i32 = 0;
-#[no_mangle]
-pub static mut fpNum: f64 = 0.;
-#[no_mangle]
-pub static mut fpLastNum: f64 = 0.;
-#[no_mangle]
-pub static mut fpParNum: [f64; 25] = [0.; 25];
-#[no_mangle]
-pub static mut fpPrecNum: [f64; 25] = [0.; 25];
-#[no_mangle]
-pub static mut fpMem: f64 = 0.;
-#[no_mangle]
-pub static mut fpTrigType: [f64; 3] = [57.2957795130823, 1.0, 63.6619772367581];
-#[no_mangle]
-pub static mut nCalc: i16 = 1;
-#[no_mangle]
-pub static mut nRadix: i16 = 10;
-#[no_mangle]
-pub static mut nDecNum: i16 = 1;
-#[no_mangle]
-pub static mut nTempCom: i16 = 0;
-#[no_mangle]
-pub static mut nParNum: i16 = 0;
-#[no_mangle]
-pub static mut nPrecNum: i16 = 0;
-#[no_mangle]
-pub static mut nOpCode: i16 = 0;
-#[no_mangle]
-pub static mut nTrig: i16 = 0;
-#[no_mangle]
-pub static mut nOp: [i16; 25] = [0; 25];
-#[no_mangle]
-pub static mut nPrecOp: [i16; 25] = [0; 25];
-#[no_mangle]
-pub static mut nLastChar: i16 = 0;
-#[no_mangle]
-pub static mut nDecMode: i16 = 0;
-#[no_mangle]
-pub static mut nHexMode: i16 = 0;
-#[no_mangle]
-pub static mut nNumZeros: i16 = 0;
-#[no_mangle]
-pub static mut bHyp: i32 = 0;
-#[no_mangle]
-pub static mut bInv: i32 = 0;
-#[no_mangle]
-pub static mut bError: i32 = 0;
-#[no_mangle]
-pub static mut bDecp: i32 = 0;
-#[no_mangle]
-pub static mut bFE: i32 = 0;
-#[no_mangle]
-pub static mut szBlank: [c_char; 6] = [0; 6];
-#[no_mangle]
-pub static mut szfpNum: [c_char; 50] = [0; 50];
-#[no_mangle]
-pub static mut szDec: [c_char; 5] = [46, 0, 0, 0, 0];
-#[no_mangle]
-pub static mut dwChop: u32 = u32::MAX;
-#[no_mangle]
-pub static mut rgpsz: [*const c_char; 78] = [std::ptr::null(); 78];
-#[no_mangle]
-pub static mut xLen: i16 = 260;
-#[no_mangle]
-pub static mut xBordAdd: i16 = 0;
-#[no_mangle]
-pub static mut tmy: i16 = 16;
-#[no_mangle]
-pub static mut tmw: i16 = 0;
-#[no_mangle]
-pub static mut yTr: [i16; 2] = [0; 2];
-#[no_mangle]
-pub static mut yRo: [i16; 2] = [0; 2];
-#[no_mangle]
-pub static mut nRow: [i16; 2] = [0; 2];
-#[no_mangle]
-pub static mut nK: [i16; 2] = [0; 2];
-extern "C" {
-    fn ProcessCommands(id: u16);
-    fn DisplayError(n: i16);
-    fn GetKey(x: u16, y: u16) -> i16;
-    fn calc_key_index(id: u32) -> i32;
-    fn calc_key_color(i: i32) -> i32;
-    fn calc_layout(mode: i32, width: i32, font_height: i32);
-    static mut nPendingError: i16;
-    static mut nLastCom: i16;
-}
-struct Host {
-    strings: Vec<CString>,
-    display: String,
-    status: String,
-    beeps: u32,
-    width: u16,
-}
-static HOST: Mutex<Option<Host>> = Mutex::new(None);
-static SERIAL: Mutex<()> = Mutex::new(());
-fn host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
-    f(HOST.lock().unwrap().as_mut().expect("calculator session"))
-}
 pub struct Resources {
     strings: Vec<CString>,
     title: String,
@@ -163,118 +55,6 @@ impl Resources {
         })
     }
 }
-#[no_mangle]
-pub extern "C" fn SetBox(_: u16, _: i32) {}
-#[no_mangle]
-pub extern "C" fn SetRadix(_: u16) {} // unsupported radix changes are blocked
-#[no_mangle]
-pub extern "C" fn StatFunctions(_: u16) {}
-#[no_mangle]
-pub extern "C" fn EnableToggles(_: i32) {}
-#[no_mangle]
-pub extern "C" fn SetStat(_: i32) {}
-#[no_mangle]
-pub extern "C" fn ShowExponent(_: i16) -> i32 {
-    0
-}
-#[no_mangle]
-pub extern "C" fn MessageBeep(_: i32) -> i32 {
-    host(|h| h.beeps += 1);
-    1
-}
-#[no_mangle]
-pub extern "C" fn SetFocus(_: i32) -> i32 {
-    1
-}
-#[no_mangle]
-pub extern "C" fn CheckRadioButton(_: i32, _: i32, _: i32, _: i32) -> i32 {
-    1
-}
-#[no_mangle]
-pub unsafe extern "C" fn SetDlgItemText(_: i32, id: i32, p: *const c_char) -> i32 {
-    if p.is_null() {
-        return 0;
-    }
-    let txt = CStr::from_ptr(p).to_string_lossy().into_owned();
-    let display_id = 413 + i32::from(nCalc);
-    host(|h| {
-        if id == display_id {
-            h.display = txt
-        } else {
-            h.status = txt
-        }
-    });
-    1
-}
-#[no_mangle]
-pub unsafe extern "C" fn lstrlen(p: *const c_char) -> i32 {
-    if p.is_null() {
-        0
-    } else {
-        CStr::from_ptr(p).to_bytes().len() as i32
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn lstrcpy(p: *mut c_char, q: *const c_char) -> *mut c_char {
-    let b = CStr::from_ptr(q).to_bytes_with_nul();
-    std::ptr::copy(b.as_ptr(), p as *mut u8, b.len());
-    p
-}
-#[no_mangle]
-pub unsafe extern "C" fn lstrcat(p: *mut c_char, q: *const c_char) -> *mut c_char {
-    lstrcpy(p.add(lstrlen(p) as usize), q);
-    p
-}
-#[no_mangle]
-pub unsafe extern "C" fn itoa(n: i32, p: *mut c_char, _: i32) -> *mut c_char {
-    let v = n.to_string();
-    std::ptr::copy_nonoverlapping(v.as_ptr(), p as *mut u8, v.len());
-    *p.add(v.len()) = 0;
-    p
-}
-#[no_mangle]
-pub extern "C" fn MenuFunctions(id: u16) {
-    let mode = match id {
-        305 => 0,
-        306 => 1,
-        _ => return,
-    };
-    let width = host(|h| h.width);
-    unsafe {
-        calc_layout(
-            mode,
-            i32::from(if mode == 1 { width * 13 / 24 } else { width }),
-            16,
-        );
-    }
-}
-#[no_mangle]
-pub extern "C" fn DisplayNum() {
-    let (n, decimal, digits, exp) = unsafe { (fpNum, bDecp != 0, nDecNum, bFE != 0) };
-    if !n.is_finite() {
-        unsafe { DisplayError(if n.is_nan() { 1 } else { 3 }) };
-        return;
-    }
-    let mut t = if exp || n.abs() >= 1e15 || (n != 0. && n.abs() < 1e-8) {
-        format!("{n:.10e}")
-    } else if decimal && digits > 0 && digits <= 12 {
-        format!("{n:.p$}", p = (digits - 1) as usize)
-    } else {
-        format!("{n:.12}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    };
-    if t.is_empty() || t == "-0" {
-        t = "0".into()
-    }
-    unsafe {
-        let ptr = std::ptr::addr_of_mut!(szfpNum).cast::<c_char>();
-        std::ptr::write_bytes(ptr, 0, 50);
-        std::ptr::copy_nonoverlapping(t.as_ptr(), ptr as *mut u8, t.len().min(49));
-    }
-    host(|h| h.display = t);
-}
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub value: f64,
@@ -293,172 +73,483 @@ pub struct Key {
     pub color: i32,
 }
 pub struct Session {
-    _guard: std::sync::MutexGuard<'static, ()>,
-    width: u16,
-    title: String,
+    resources: Resources,
+    scientific: bool,
+    value: f64,
+    memory: f64,
+    error: Option<i16>,
+    entry: Option<String>,
+    operators: Vec<u16>,
+    operands: Vec<f64>,
+    awaiting: bool,
+    repeat: Option<(u16, f64)>,
+    trig: u16,
+    inverse: bool,
+    hyperbolic: bool,
+    scientific_notation: bool,
     presses: usize,
 }
 impl Session {
     pub fn new(res: Resources, scientific: bool) -> Result<Self> {
-        let guard = SERIAL.lock().unwrap();
-        let width = res.width;
-        let title = res.title;
-        *HOST.lock().unwrap() = Some(Host {
-            strings: res.strings,
-            display: "0".into(),
-            status: String::new(),
-            beeps: 0,
-            width,
-        });
-        let mut session = Self {
-            _guard: guard,
-            width,
-            title,
+        Ok(Self {
+            resources: res,
+            scientific,
+            value: 0.,
+            memory: 0.,
+            error: None,
+            entry: None,
+            operators: vec![],
+            operands: vec![],
+            awaiting: false,
+            repeat: None,
+            trig: 127,
+            inverse: false,
+            hyperbolic: false,
+            scientific_notation: false,
             presses: 0,
-        };
-        unsafe {
-            host(|h| {
-                let p = std::ptr::addr_of_mut!(rgpsz).cast::<*const c_char>();
-                for (i, s) in h.strings.iter().enumerate() {
-                    p.add(i).write(s.as_ptr());
-                }
-            });
-            fpNum = 0.;
-            fpLastNum = 0.;
-            fpMem = 0.;
-            nRadix = 10;
-            nTrig = 0;
-            nDecMode = 0;
-            nHexMode = 0;
-            nNumZeros = 0;
-            nLastCom = 0;
-            nPendingError = 0;
-            bError = 0;
-            bInv = 0;
-            bHyp = 0;
-            bDecp = 0;
-            bFE = 0;
-            calc_layout(
-                if scientific { 0 } else { 1 },
-                i32::from(if scientific { width } else { width * 13 / 24 }),
-                16,
-            );
-        }
-        session.press(81)?;
-        Ok(session)
+        })
     }
     pub fn is_scientific(&self) -> bool {
-        unsafe { nCalc == 0 }
+        self.scientific
     }
     pub fn dimensions(&self) -> (u16, u16) {
-        if self.is_scientific() {
-            (self.width, 316)
+        if self.scientific {
+            (self.resources.width, 316)
         } else {
-            (self.width * 13 / 24, 224)
+            (self.resources.width * 13 / 24, 224)
         }
     }
     pub fn title(&self) -> &str {
-        &self.title
+        &self.resources.title
+    }
+    fn clear(&mut self) {
+        self.value = 0.;
+        self.error = None;
+        self.entry = None;
+        self.operators.clear();
+        self.operands.clear();
+        self.repeat = None;
+        self.awaiting = false;
+        self.inverse = false;
+        self.hyperbolic = false;
+        self.presses = 0;
+    }
+    fn priority(&self, op: u16) -> u8 {
+        if !self.scientific {
+            1
+        } else {
+            match op {
+                95 => 3,
+                90 | 91 | 94 => 2,
+                _ => 1,
+            }
+        }
+    }
+    fn apply(op: u16, a: f64, b: f64) -> std::result::Result<f64, i16> {
+        let v = match op {
+            90 if b == 0. => return Err(0),
+            90 => a / b,
+            91 => a * b,
+            92 => a + b,
+            93 => a - b,
+            94 if b == 0. => return Err(0),
+            94 => a % b,
+            95 => a.powf(b),
+            _ => return Err(2),
+        };
+        if v.is_nan() {
+            Err(1)
+        } else if !v.is_finite() {
+            Err(3)
+        } else {
+            Ok(v)
+        }
+    }
+    fn reduce(&mut self) -> std::result::Result<(), i16> {
+        let op = self.operators.pop().ok_or(2i16)?;
+        let b = self.operands.pop().ok_or(2i16)?;
+        let a = self.operands.pop().ok_or(2i16)?;
+        let v = Self::apply(op, a, b)?;
+        self.operands.push(v);
+        self.value = v;
+        Ok(())
+    }
+    fn binary(&mut self, op: u16) -> std::result::Result<(), i16> {
+        if self.awaiting && !self.operators.is_empty() {
+            *self.operators.last_mut().unwrap() = op;
+            return Ok(());
+        }
+        self.operands.push(self.value);
+        while self
+            .operators
+            .last()
+            .is_some_and(|&p| self.priority(p) >= self.priority(op))
+        {
+            self.reduce()?;
+        }
+        self.operators.push(op);
+        self.entry = None;
+        self.awaiting = true;
+        self.repeat = None;
+        Ok(())
+    }
+    fn equals(&mut self) -> std::result::Result<(), i16> {
+        if self.operators.is_empty() {
+            if let Some((op, b)) = self.repeat {
+                self.value = Self::apply(op, self.value, b)?;
+            }
+        } else {
+            let op = *self.operators.last().unwrap();
+            let b = self.value;
+            self.operands.push(b);
+            while !self.operators.is_empty() {
+                self.reduce()?;
+            }
+            self.value = self.operands.pop().unwrap_or(b);
+            self.repeat = Some((op, b));
+        }
+        self.entry = None;
+        self.awaiting = false;
+        Ok(())
+    }
+    fn typed(&mut self, ch: char) {
+        if self.entry.is_none() {
+            self.entry = Some(String::new());
+            self.repeat = None;
+        }
+        self.awaiting = false;
+        let s = self.entry.as_mut().unwrap();
+        if ch == '.' {
+            if s.contains('.') {
+                return;
+            }
+            if s.is_empty() {
+                s.push('0');
+            }
+        }
+        if s.len() >= 16 {
+            return;
+        }
+        if s == "0" && ch != '.' {
+            s.clear();
+        }
+        s.push(ch);
+        if let Ok(v) = s.parse::<f64>() {
+            self.value = v;
+        }
+    }
+    fn unary(&mut self, op: u16) -> std::result::Result<(), i16> {
+        let x = self.value;
+        let inv = self.inverse;
+        self.inverse = false;
+        let to_rad = match self.trig {
+            128 => 1.,
+            129 => std::f64::consts::PI / 200.,
+            _ => std::f64::consts::PI / 180.,
+        };
+        let v = match op {
+            96 => x.trunc(),
+            98..=100 => match (op, self.hyperbolic, inv) {
+                (98, false, false) => (x * to_rad).sin(),
+                (99, false, false) => (x * to_rad).cos(),
+                (100, false, false) => (x * to_rad).tan(),
+                (98, false, true) => x.asin() / to_rad,
+                (99, false, true) => x.acos() / to_rad,
+                (100, false, true) => x.atan() / to_rad,
+                (98, true, false) => x.sinh(),
+                (99, true, false) => x.cosh(),
+                (100, true, false) => x.tanh(),
+                (98, true, true) => x.asinh(),
+                (99, true, true) => x.acosh(),
+                _ => x.atanh(),
+            },
+            101 => {
+                if inv {
+                    x.exp()
+                } else {
+                    x.ln()
+                }
+            }
+            102 => {
+                if inv {
+                    10f64.powf(x)
+                } else {
+                    x.log10()
+                }
+            }
+            103 => {
+                if self.scientific && !inv {
+                    x * x
+                } else {
+                    x.sqrt()
+                }
+            }
+            104 => {
+                if inv {
+                    x.cbrt()
+                } else {
+                    x * x * x
+                }
+            }
+            105 => {
+                if x < 0. || x.fract() != 0. {
+                    return Err(1);
+                }
+                if x > 170. {
+                    return Err(3);
+                }
+                (1..=x as u32).fold(1., |a, b| a * f64::from(b))
+            }
+            106 => {
+                if x == 0. {
+                    return Err(0);
+                }
+                1. / x
+            }
+            107 => {
+                let a = x.abs();
+                let d = a.floor();
+                let f = (a - d) * if inv { 100. } else { 60. };
+                let m = f.floor();
+                let sec = (f - m) * if inv { 100. } else { 60. };
+                x.signum()
+                    * (if inv {
+                        d + m / 60. + sec / 3600.
+                    } else {
+                        d + m / 100. + sec / 10000.
+                    })
+            }
+            108 => {
+                if matches!(self.operators.last(), Some(92 | 93)) {
+                    self.operands.last().copied().unwrap_or(0.) * x / 100.
+                } else {
+                    x / 100.
+                }
+            }
+            110 => std::f64::consts::PI,
+            _ => return Err(2),
+        };
+        if v.is_nan() {
+            return Err(1);
+        }
+        if !v.is_finite() {
+            return Err(3);
+        }
+        self.value = v;
+        self.entry = None;
+        self.awaiting = false;
+        Ok(())
     }
     pub fn press(&mut self, id: u16) -> Result<Snapshot> {
         let standard = matches!(id,48..=57|80..=83|85|90..=93|103|106|108|111..=115|305|306);
         let science =
-            self.is_scientific() && matches!(id,94..=96|98..=102|104..=105|107|109..=110|125..=129);
+            self.scientific && matches!(id,94..=96|98..=102|104..=105|107|109..=110|125..=129);
         if !standard && !science {
             return Err(format!("unsupported command {id}").into());
         }
         if id == 81 {
-            self.presses = 0
-        } else {
-            self.presses += 1;
-            if self.presses > 4096 {
-                return Err("press Clear before continuing".into());
-            }
+            self.clear();
+            return Ok(self.snapshot());
         }
-        unsafe {
-            ProcessCommands(id);
-            if bError == 0 && !fpNum.is_finite() {
-                DisplayError(if fpNum.is_nan() { 1 } else { 3 });
+        if self.error.is_some() {
+            return Ok(self.snapshot());
+        }
+        self.presses += 1;
+        if self.presses > 4096 {
+            return Err("press Clear before continuing".into());
+        }
+        let result = match id {
+            48..=57 | 85 => {
+                self.typed(if id == 85 { '.' } else { char::from(id as u8) });
+                Ok(())
             }
+            80 => {
+                self.value = -self.value;
+                if let Some(s) = &mut self.entry {
+                    if s.starts_with('-') {
+                        s.remove(0);
+                    } else {
+                        s.insert(0, '-');
+                    }
+                }
+                Ok(())
+            }
+            82 => {
+                self.value = 0.;
+                self.entry = None;
+                self.awaiting = false;
+                Ok(())
+            }
+            83 => {
+                if let Some(s) = &mut self.entry {
+                    s.pop();
+                    if s.is_empty() || s == "-" {
+                        *s = "0".into()
+                    }
+                    self.value = s.parse().unwrap_or(0.);
+                }
+                Ok(())
+            }
+            90..=95 => self.binary(id),
+            111 => self.equals(),
+            112 => {
+                self.memory = 0.;
+                Ok(())
+            }
+            113 => {
+                self.value = self.memory;
+                self.entry = None;
+                self.awaiting = false;
+                Ok(())
+            }
+            114 => {
+                self.memory = self.value;
+                Ok(())
+            }
+            115 => {
+                let m = self.memory + self.value;
+                if m.is_finite() {
+                    self.memory = m;
+                    Ok(())
+                } else {
+                    Err(3)
+                }
+            }
+            109 => {
+                self.scientific_notation = !self.scientific_notation;
+                Ok(())
+            }
+            125 => {
+                self.inverse = !self.inverse;
+                Ok(())
+            }
+            126 => {
+                self.hyperbolic = !self.hyperbolic;
+                Ok(())
+            }
+            127..=129 => {
+                self.trig = id;
+                Ok(())
+            }
+            305 | 306 => {
+                self.scientific = id == 305;
+                Ok(())
+            }
+            _ => self.unary(id),
+        };
+        if let Err(e) = result {
+            self.error = Some(e);
         }
         Ok(self.snapshot())
     }
     pub fn snapshot(&self) -> Snapshot {
-        let (value, error, memory) = unsafe {
-            (
-                fpNum,
-                if bError != 0 {
-                    Some(nPendingError)
-                } else {
-                    None
-                },
-                fpMem,
-            )
+        let display = if let Some(err) = self.error {
+            self.resources.strings[(67 + err) as usize]
+                .to_string_lossy()
+                .into_owned()
+        } else if let Some(s) = &self.entry {
+            s.clone()
+        } else if self.scientific_notation
+            || self.value.abs() >= 1e15
+            || (self.value != 0. && self.value.abs() < 1e-8)
+        {
+            format!("{:.10e}", self.value)
+        } else {
+            let t = format!("{:.12}", self.value);
+            let t = t.trim_end_matches('0').trim_end_matches('.');
+            if t == "-0" {
+                "0".into()
+            } else {
+                t.into()
+            }
         };
         Snapshot {
-            value,
-            error,
-            memory,
-            display: host(|h| h.display.clone()),
+            value: self.value,
+            display,
+            error: self.error,
+            memory: self.memory,
         }
     }
     pub fn hit(&self, x: u16, y: u16) -> Option<u16> {
-        let (w, h) = self.dimensions();
-        if x >= w || y >= h {
-            return None;
-        }
-        let id = unsafe { GetKey(x, y) };
-        if id > 0 {
-            Some(id as u16)
-        } else {
-            None
-        }
+        self.keys()
+            .iter()
+            .find(|k| x >= k.x && x < k.x + k.w && y >= k.y && y < k.y + k.h)
+            .map(|k| k.id)
     }
     pub fn keys(&self) -> Vec<Key> {
-        let (w, h) = self.dimensions();
-        let mut map: BTreeMap<u16, (u16, u16, u16, u16)> = BTreeMap::new();
-        for y in 0..h {
-            for x in 0..w {
-                if let Some(id) = self.hit(x, y) {
-                    let e = map.entry(id).or_insert((x, y, x, y));
-                    e.0 = e.0.min(x);
-                    e.1 = e.1.min(y);
-                    e.2 = e.2.max(x);
-                    e.3 = e.3.max(y);
-                }
-            }
+        // Historic resource-label order. Data rather than imported program logic.
+        const IDS: [u16; 61] = [
+            84, 117, 118, 119, 120, 109, 107, 98, 99, 100, 40, 116, 95, 104, 103, 41, 101, 102,
+            105, 106, 112, 113, 114, 115, 110, 55, 52, 49, 48, 65, 56, 53, 50, 80, 66, 57, 54, 51,
+            85, 67, 90, 91, 93, 92, 68, 94, 87, 89, 103, 108, 106, 111, 69, 86, 88, 97, 96, 70, 81,
+            82, 83,
+        ];
+        let (w, _) = self.dimensions();
+        let cols = if self.scientific { 11 } else { 6 };
+        let rows = if self.scientific { 5 } else { 4 };
+        let kw = (w - 12 - (cols - 1) * 4) / cols;
+        let left = (w - (cols * kw + (cols - 1) * 4)) / 2;
+        let regular: Vec<usize> = if self.scientific {
+            (0..58).filter(|i| !(48..=50).contains(i)).collect()
+        } else {
+            (20..58)
+                .filter(|i| matches!(i,20..=23|25..=28|30..=33|35..=38|40..=43|48..=51))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (n, i) in regular.into_iter().enumerate() {
+            let row = n as u16 % rows;
+            let col = n as u16 / rows;
+            let color = match i {
+                20..=23 => 4,
+                25..=38 | 24 | 39 | 44 | 52 | 57 => 2,
+                40..=43 | 45..=47 | 51 | 53..=56 => 0,
+                0..=4 => 2,
+                10 | 15 => 7,
+                _ => 1,
+            };
+            out.push(Key {
+                id: IDS[i],
+                x: left + col * (kw + 4),
+                y: if self.scientific { 108 } else { 72 } + row * 32,
+                w: kw,
+                h: 28,
+                index: i,
+                color,
+            });
         }
-        map.into_iter()
-            .filter_map(|(id, (x, y, r, b))| {
-                let idx = unsafe { calc_key_index(id.into()) };
-                if idx < 0 {
-                    return None;
-                }
-                Some(Key {
-                    id,
-                    x,
-                    y,
-                    w: r - x + 1,
-                    h: b - y + 1,
-                    index: idx as usize,
-                    color: unsafe { calc_key_color(idx) },
-                })
-            })
-            .collect()
+        let top_width = kw * 2 + 4;
+        for (n, i) in [83u16, 82, 81].into_iter().enumerate() {
+            let index = if i == 81 {
+                58
+            } else if i == 82 {
+                59
+            } else {
+                60
+            };
+            out.push(Key {
+                id: i,
+                x: w - 6 - (3 - n as u16) * (top_width + 4) + 4,
+                y: if self.scientific { 76 } else { 40 },
+                w: top_width,
+                h: 28,
+                index,
+                color: 0,
+            });
+        }
+        out
     }
     pub fn label(&self, k: &Key) -> String {
-        host(|h| h.strings[k.index].to_string_lossy().into_owned())
+        self.resources.strings[k.index]
+            .to_string_lossy()
+            .into_owned()
     }
     pub fn memory_status(&self) -> String {
-        host(|h| h.status.clone())
-    }
-}
-impl Drop for Session {
-    fn drop(&mut self) {
-        unsafe {
-            std::ptr::write_bytes(std::ptr::addr_of_mut!(rgpsz).cast::<*const c_char>(), 0, 78);
+        if self.memory != 0. {
+            "M".into()
+        } else {
+            String::new()
         }
-        HOST.lock().unwrap().take();
     }
 }
 pub fn key_command(b: u8) -> Option<u16> {
@@ -516,7 +607,7 @@ pub fn proof(res: Resources) -> Result<()> {
     close(run_keys(&mut s, &[81, 53, 105])?.value, 120.);
     close(run_keys(&mut s, &[81, 51, 48, 98])?.value, 0.5);
     close(run_keys(&mut s, &[81, 50, 95, 51, 111])?.value, 8.);
-    println!("CALC_ORIGINAL_COMMAND_ARITHMETIC_OK cases=12 standard_keys=27 scientific_keys=58");
+    println!("CALC_RUST_COMMAND_ARITHMETIC_OK cases=12 standard_keys=27 scientific_keys=58");
     Ok(())
 }
 
@@ -532,9 +623,9 @@ pub fn run_x11(
         protocol::{xproto::*, Event},
         wrapper::ConnectionExt as _,
     };
-    extern "C" {
-        fn calc_color(i: i32) -> u32;
-    }
+    const PALETTE: [u32; 8] = [
+        0x0000ff, 0x808000, 0xff0000, 0xff0000, 0xff00ff, 0x0000ff, 0xffffff, 0x000000,
+    ];
     let (c, n) = x11rb::connect(None)?;
     let screen = &c.setup().roots[n];
     let win = c.generate_id()?;
@@ -554,7 +645,7 @@ pub fn run_x11(
         .pixel;
     let mut colors = [ink; 8];
     for (i, col) in colors.iter_mut().enumerate() {
-        let clr = unsafe { calc_color(i as i32) };
+        let clr = PALETTE[i];
         *col = c
             .alloc_color(
                 screen.default_colormap,
@@ -704,23 +795,19 @@ pub fn run_x11(
                 let x = ctl.rect.x * 2;
                 let y = ctl.rect.y * 2 + BAR_H as i16;
                 let label = if (127..=129).contains(&id) {
-                    host(|h| {
-                        h.strings[(id - 127 + 64) as usize]
-                            .to_string_lossy()
-                            .into_owned()
-                    })
+                    s.resources.strings[(id - 127 + 64) as usize]
+                        .to_string_lossy()
+                        .into_owned()
                 } else {
                     ctl.label.clone()
                 };
                 outline(x, y + 2, 12, 12, ink)?;
-                let on = unsafe {
-                    match id {
-                        123 => true,
-                        125 => bInv != 0,
-                        126 => bHyp != 0,
-                        127..=129 => nTrig == id as i16 - 127,
-                        _ => false,
-                    }
+                let on = match id {
+                    123 => true,
+                    125 => s.inverse,
+                    126 => s.hyperbolic,
+                    127..=129 => s.trig == id,
+                    _ => false,
                 };
                 if on {
                     fill(x + 3, y + 5, 6, 6, ink)?;
@@ -782,10 +869,7 @@ pub fn run_x11(
         if a == b {
             return Err("Calculator display failed to change".into());
         }
-        println!(
-            "CALC_ORIGINAL_X11_OK keys={} image_changed=true",
-            keys.len()
-        );
+        println!("CALC_RUST_X11_OK keys={} image_changed=true", keys.len());
         c.destroy_window(win)?.check()?;
         return Ok(());
     }

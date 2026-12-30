@@ -1,6 +1,5 @@
-//! Rust native state/ABI for locally compiled original Windows Calendar.
-#![allow(non_snake_case, non_upper_case_globals)]
-use std::{collections::BTreeMap, ptr, sync::Mutex};
+//! Native Rust state and Gregorian date calculations for Calendar.
+use std::collections::BTreeMap;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,12 +13,12 @@ impl Date {
         if !(1980..=2099).contains(&year) || !(1..=12).contains(&month) || day == 0 {
             return None;
         }
-        let mut d = Self {
+        let d = Self {
             month: month - 1,
             day: day - 1,
             year: year - 1980,
         };
-        if day as i32 > unsafe { CDaysMonth(&mut d) } {
+        if day > d.days_in_month() {
             return None;
         }
         Some(d)
@@ -34,28 +33,40 @@ impl Date {
         self.day + 1
     }
     pub fn day_number(self) -> u16 {
-        let mut d = self;
-        unsafe { DtFromPd3(&mut d) }
+        let days_years: u32 = (1980..self.year())
+            .map(|y| if leap_year(y) { 366 } else { 365 })
+            .sum();
+        let days_months: u32 = (1..self.month())
+            .map(|m| u32::from(days_month(self.year(), m)))
+            .sum();
+        (days_years + days_months + u32::from(self.day)) as u16
     }
     pub fn from_number(d: u16) -> Option<Self> {
         if d > 0xab35 {
             return None;
         }
-        let mut out = Self {
-            month: 0,
-            day: 0,
-            year: 0,
-        };
-        unsafe { GetD3FromDt(d, &mut out) };
-        Some(out)
+        let mut days = u32::from(d);
+        let mut year = 1980;
+        loop {
+            let span = if leap_year(year) { 366 } else { 365 };
+            if days < span {
+                break;
+            }
+            days -= span;
+            year += 1;
+        }
+        let mut month = 1;
+        while days >= u32::from(days_month(year, month)) {
+            days -= u32::from(days_month(year, month));
+            month += 1;
+        }
+        Self::new(year, month, days as u16 + 1)
     }
     pub fn days_in_month(self) -> u16 {
-        let mut d = self;
-        (unsafe { CDaysMonth(&mut d) }) as u16
+        days_month(self.year(), self.month())
     }
     pub fn weekday(self) -> u16 {
-        let mut d = self;
-        unsafe { GetWeekday(&mut d) }
+        (self.day_number() + 2) % 7
     }
     pub fn parse(s: &str) -> Option<Self> {
         let v = s
@@ -80,11 +91,17 @@ impl Date {
         Self::from_number(n.saturating_sub(3652).min(0xab35) as u16).unwrap()
     }
 }
-const EPOCH: Date = Date {
-    month: 0,
-    day: 0,
-    year: 0,
-};
+fn leap_year(year: u16) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+fn days_month(year: u16, month: u16) -> u16 {
+    match month {
+        2 if leap_year(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
 pub const TODAY_BIT: i32 = 64;
 pub const MARK_BOX: i32 = 128;
 pub const MARK_MASK: i32 = 128 | 256 | 512 | 1024 | 2048;
@@ -95,149 +112,6 @@ pub struct Rect {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-}
-#[repr(C)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Desc {
-    dt: u16,
-    marked: i32,
-}
-
-extern "C" {
-    fn GetWeekday(d: *mut Date) -> u16;
-    fn CDaysMonth(d: *mut Date) -> i32;
-    fn DtFromPd3(d: *mut Date) -> u16;
-    fn GetD3FromDt(dt: u16, d: *mut Date);
-    fn ByteTo2Digs(d: u8, text: *mut u8);
-    fn SetUpMonth();
-    fn BuildMonthGrid();
-    fn MapDayToRect(day: u16, r: *mut Rect);
-    fn ShowMonthPrevNext(next: i32);
-    fn MouseSelectDay(p: Point, dbl: i32);
-    fn JumpDate(d: *mut Date);
-    fn CmdMark();
-}
-// Exact C object linked only by the optional Calendar binary.
-#[no_mangle]
-static vrgcDaysMonth: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-#[no_mangle]
-static mut vd3Sel: Date = EPOCH;
-#[no_mangle]
-static mut vd3Cur: Date = EPOCH;
-#[no_mangle]
-static mut vd3To: Date = EPOCH;
-#[no_mangle]
-static mut vwWeekdayFirst: u16 = 0;
-#[no_mangle]
-static mut vwDaySticky: u16 = 0;
-#[no_mangle]
-static mut vcDaysMonth: i32 = 0;
-#[no_mangle]
-static mut vcWeeksMonth: i32 = 0;
-#[no_mangle]
-static mut vrgbMonth: [i32; 56] = [0; 56];
-#[no_mangle]
-static mut vrgxcoGrid: [i32; 8] = [0; 8];
-#[no_mangle]
-static mut vrgycoGrid: [i32; 7] = [0; 7];
-#[no_mangle]
-static mut vcxWnd2B: i32 = 0;
-#[no_mangle]
-static mut vcxBorder: i32 = 1;
-#[no_mangle]
-static mut vcxVScrollBar: i32 = 0;
-#[no_mangle]
-static mut vcxHScrollBar: i32 = 0;
-#[no_mangle]
-static mut vcyWnd2BBot: i32 = 0;
-#[no_mangle]
-static mut vcyBorder: i32 = 1;
-#[no_mangle]
-static mut vcyHScrollBar: i32 = 0;
-#[no_mangle]
-static mut vcyWnd2B: i32 = 0;
-#[no_mangle]
-static mut vcyWnd2BTop: i32 = 0;
-#[no_mangle]
-static mut vmScrollMax: i32 = 0;
-#[no_mangle]
-static mut hmScrollMax: i32 = 0;
-#[no_mangle]
-static mut vmScrollPos: i32 = 0;
-#[no_mangle]
-static mut hmScrollPos: i32 = 0;
-#[no_mangle]
-static mut vcddUsed: i32 = 0;
-#[no_mangle]
-static mut vhwnd2B: u32 = 2;
-#[no_mangle]
-static mut vhwnd2A: u32 = 1;
-#[no_mangle]
-static mut vhwnd0: u32 = 0;
-#[no_mangle]
-static mut viMarkSymbol: i32 = 0;
-#[no_mangle]
-static mut vfDayMode: i32 = 0;
-#[no_mangle]
-static mut vfDirty: i32 = 0;
-static LOCK: Mutex<()> = Mutex::new(());
-static mut TABLE: *mut Desc = ptr::null_mut();
-#[no_mangle]
-unsafe extern "C" fn TddLock() -> *mut Desc {
-    TABLE
-}
-#[no_mangle]
-extern "C" fn TddUnlock() {}
-#[no_mangle]
-unsafe extern "C" fn FFetchTargetDate() -> i32 {
-    i32::from(
-        vd3To.month < 12 && vd3To.year <= 119 && vd3To.day < (CDaysMonth(&raw mut vd3To) as u16),
-    )
-}
-// Original methods issue paint/focus notifications, and the native X11
-// event loop redraws from the returned snapshot instead of using Win16 HWNDs.
-#[no_mangle]
-extern "C" fn SetScrollPos(_: u32, _: i32, pos: i32, _: i32) -> i32 {
-    pos
-}
-#[no_mangle]
-extern "C" fn InvalidateRect(_: u32, _: *mut Rect, _: i32) -> i32 {
-    1
-}
-#[no_mangle]
-extern "C" fn UpdateWindow(_: u32) -> i32 {
-    1
-}
-#[no_mangle]
-extern "C" fn SetNotesEc() {}
-#[no_mangle]
-extern "C" fn DispDate(_: u32, _: *mut Date) {}
-#[no_mangle]
-extern "C" fn InvertDay(_: u32, _: u16) {}
-#[no_mangle]
-extern "C" fn PositionCaret() {}
-#[no_mangle]
-extern "C" fn CalGetDC(_: u32) -> u32 {
-    1
-}
-#[no_mangle]
-extern "C" fn ReleaseDC(_: u32, _: u32) -> i32 {
-    1
-}
-#[no_mangle]
-extern "C" fn GetFocus() -> u32 {
-    2
-}
-#[no_mangle]
-extern "C" fn CalSetFocus(_: u32) {}
-#[no_mangle]
-unsafe extern "C" fn DayMode(_: *mut Date) {
-    vfDayMode = 1;
 }
 #[derive(Clone, Debug)]
 pub struct Cell {
@@ -296,104 +170,93 @@ impl Calendar {
     pub fn set_day_mode(&mut self, value: bool) {
         self.day_mode = value;
     }
-    fn run(&mut self, width: i32, height: i32, task: impl FnOnce()) -> Snapshot {
-        assert!((140..=4096).contains(&width) && (120..=4096).contains(&height));
-        let _guard = LOCK.lock().unwrap();
-        let here = self.selected.day_number();
-        let mut m = self.marks.clone();
-        // CmdMark's original precondition: selected date already in table.
-        m.entry(here).or_insert(0);
-        let mut dd = m
-            .iter()
-            .map(|(dt, marked)| Desc {
-                dt: *dt,
-                marked: *marked,
-            })
-            .collect::<Vec<_>>();
-        unsafe {
-            TABLE = dd.as_mut_ptr();
-            vcddUsed = dd.len() as i32;
-            vd3Sel = self.selected;
-            vd3Cur = self.today();
-            vd3To = self.selected;
-            vwDaySticky = self.sticky;
-            vcxWnd2B = width;
-            vcyWnd2B = height;
-            vcyWnd2BBot = height;
-            vcyWnd2BTop = 0;
-            vfDayMode = i32::from(self.day_mode);
-            vfDirty = 0;
-            SetUpMonth();
-            BuildMonthGrid();
-            task();
-            SetUpMonth();
-            BuildMonthGrid();
-            self.selected = vd3Sel;
-            self.sticky = vwDaySticky;
-            self.day_mode = vfDayMode != 0;
-            self.marks = dd
-                .iter()
-                .filter(|d| d.marked != 0)
-                .map(|d| (d.dt, d.marked))
-                .collect();
-            let mut cells = Vec::new();
-            for d in 0..vcDaysMonth {
-                let mut area = Rect::default();
-                MapDayToRect(d as u16, &mut area);
-                cells.push(Cell {
+    pub fn snapshot(&mut self, w: i32, h: i32) -> Snapshot {
+        assert!((140..=4096).contains(&w) && (120..=4096).contains(&h));
+        let first = Date::new(self.selected.year(), self.selected.month(), 1).unwrap();
+        let start = usize::from(first.weekday());
+        let days = usize::from(first.days_in_month());
+        let weeks = (start + days).div_ceil(7);
+        let columns = std::array::from_fn(|i| w * i as i32 / 7);
+        let rows = std::array::from_fn(|i| h * (i.min(weeks) as i32) / weeks as i32);
+        let entries = (0..days)
+            .map(|d| {
+                let index = start + d;
+                let row = index / 7;
+                let col = index % 7;
+                let n = first.day_number() + d as u16;
+                let flags = self.marks.get(&n).copied().unwrap_or(0)
+                    | if n == self.today().day_number() {
+                        TODAY_BIT
+                    } else {
+                        0
+                    };
+                Cell {
                     day: d as u16 + 1,
-                    flags: vrgbMonth[vwWeekdayFirst as usize + d as usize] & !31,
-                    area,
-                });
-            }
-            let snap = Snapshot {
-                selected: self.selected,
-                weeks: vcWeeksMonth,
-                days: cells,
-                columns: vrgxcoGrid,
-                rows: vrgycoGrid,
-                day_mode: self.day_mode,
-            };
-            TABLE = ptr::null_mut();
-            vcddUsed = 0;
-            snap
+                    flags,
+                    area: Rect {
+                        left: columns[col],
+                        top: rows[row],
+                        right: columns[col + 1],
+                        bottom: rows[row + 1],
+                    },
+                }
+            })
+            .collect();
+        Snapshot {
+            selected: self.selected,
+            weeks: weeks as i32,
+            days: entries,
+            columns,
+            rows,
+            day_mode: self.day_mode,
         }
     }
-    pub fn snapshot(&mut self, w: i32, h: i32) -> Snapshot {
-        self.run(w, h, || {})
-    }
     pub fn next_month(&mut self, next: bool, w: i32, h: i32) -> Snapshot {
-        self.run(w, h, || unsafe { ShowMonthPrevNext(i32::from(next)) })
+        let now = i32::from(self.selected.year) * 12 + i32::from(self.selected.month);
+        let target = now + if next { 1 } else { -1 };
+        if (0..120 * 12).contains(&target) {
+            let year = 1980 + (target / 12) as u16;
+            let month = (target % 12) as u16 + 1;
+            self.selected =
+                Date::new(year, month, (self.sticky + 1).min(days_month(year, month))).unwrap();
+        }
+        self.snapshot(w, h)
     }
-    pub fn select(&mut self, mut d: Date, w: i32, h: i32) -> Snapshot {
-        self.run(w, h, || unsafe { JumpDate(&mut d) })
+    pub fn select(&mut self, d: Date, w: i32, h: i32) -> Snapshot {
+        self.selected = d;
+        self.sticky = d.day;
+        self.snapshot(w, h)
     }
     pub fn click(&mut self, x: i32, y: i32, double: bool, w: i32, h: i32) -> Snapshot {
-        self.run(w, h, || unsafe {
-            MouseSelectDay(Point { x, y }, i32::from(double))
-        })
+        let view = self.snapshot(w, h);
+        if let Some(cell) = view
+            .days
+            .iter()
+            .find(|c| x >= c.area.left && x < c.area.right && y >= c.area.top && y < c.area.bottom)
+        {
+            self.selected =
+                Date::new(self.selected.year(), self.selected.month(), cell.day).unwrap();
+            self.sticky = self.selected.day;
+            if double {
+                self.day_mode = true;
+            }
+        }
+        self.snapshot(w, h)
     }
     pub fn mark(&mut self, w: i32, h: i32) -> Snapshot {
-        let old = self
-            .marks
-            .get(&self.selected.day_number())
-            .copied()
-            .unwrap_or(0);
-        self.run(w, h, || unsafe {
-            viMarkSymbol = if old != 0 { 0 } else { MARK_BOX };
-            CmdMark()
-        })
+        let key = self.selected.day_number();
+        if self.marks.remove(&key).is_none() {
+            self.marks.insert(key, MARK_BOX);
+        }
+        self.snapshot(w, h)
     }
 }
 pub fn day_text(day: u16) -> String {
     if day > 99 {
-        return "?".into();
+        "?".into()
+    } else {
+        day.to_string()
     }
-    let mut b = [0u8; 2];
-    unsafe { ByteTo2Digs(day as u8, b.as_mut_ptr()) };
-    String::from_utf8_lossy(&b)
-        .trim_start_matches('0')
-        .to_string()
 }
 pub struct Locale {
     pub months: Vec<String>,

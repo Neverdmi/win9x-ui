@@ -1,512 +1,136 @@
-//! Local port of original Notepad file lifecycle and Search routines.
-//! The old code sees only a bounded in-memory edit buffer and virtual file.
-#![allow(non_snake_case, non_upper_case_globals)]
-use std::error::Error;
-use std::{
-    ffi::{c_char, CStr, CString},
-    path::Path,
-    sync::Mutex,
-};
+//! Native Notepad document and search operations, independent of Win16 code.
+use std::{error::Error, path::Path};
 const MAX: usize = 65535;
-const HANDLE: i32 = 1;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-#[repr(C)]
-pub struct OFStruct {
-    path: [c_char; 128],
-}
-#[no_mangle]
-pub static mut rgbOpen: OFStruct = OFStruct { path: [0; 128] };
-#[no_mangle]
-pub static mut hEdit: i32 = HANDLE;
-#[no_mangle]
-pub static mut hwndEdit: i32 = 1;
-#[no_mangle]
-pub static mut hwndNP: i32 = 2;
-#[no_mangle]
-pub static mut hDlgFind: i32 = 0;
-#[no_mangle]
-pub static mut hWaitCursor: i32 = 1;
-#[no_mangle]
-pub static mut fp: i32 = 1;
-#[no_mangle]
-pub static mut fUntitled: i32 = 1;
-#[no_mangle]
-pub static mut fCase: i32 = 0;
-#[no_mangle]
-pub static mut fReverse: i32 = 0;
-#[no_mangle]
-pub static mut wEmSetHandle: u16 = 0;
-#[no_mangle]
-pub static mut szFileName: [c_char; 128] = [0; 128];
-#[no_mangle]
-pub static mut szSearch: [c_char; 32] = [0; 32];
-static EMPTY: &[u8] = b"\0";
-#[no_mangle]
-pub static mut szNN: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szCREATEERR: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szWE: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szFTL: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szDiskError: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szINF: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szUntitled: *const c_char = std::ptr::null();
-#[no_mangle]
-pub static mut szCFS: *const c_char = std::ptr::null();
-#[derive(Clone)]
-struct Host {
-    text: Box<[u8]>,
-    input: Vec<u8>,
-    saved: Vec<u8>,
-    pos: usize,
+
+pub struct Session {
+    text: Vec<u8>,
     sel: (usize, usize),
-    alerts: u32,
     title: String,
     modified: bool,
-    time: CString,
-    date: CString,
-}
-impl Host {
-    fn new(input: Vec<u8>, time: &str, date: &str) -> Result<Self> {
-        Ok(Self {
-            text: vec![0; MAX + 8].into_boxed_slice(),
-            input,
-            saved: vec![],
-            pos: 0,
-            sel: (0, 0),
-            alerts: 0,
-            title: String::new(),
-            modified: false,
-            time: CString::new(time)?,
-            date: CString::new(date)?,
-        })
-    }
-    fn len(&self) -> usize {
-        self.text
-            .iter()
-            .position(|x| *x == 0)
-            .unwrap_or(MAX)
-            .min(MAX)
-    }
-    fn bytes(&self) -> Vec<u8> {
-        self.text[..self.len()].to_vec()
-    }
-    fn set(&mut self, bytes: &[u8]) {
-        let n = bytes.len().min(MAX);
-        self.text.fill(0);
-        self.text[..n].copy_from_slice(&bytes[..n]);
-        self.sel = (0, 0);
-    }
-    fn replace(&mut self, bytes: &[u8]) {
-        let old = self.bytes();
-        let a = self.sel.0.min(old.len());
-        let b = self.sel.1.min(old.len()).max(a);
-        let n = a + bytes.len() + old.len() - b;
-        if n > MAX {
-            return;
-        }
-        let mut v = Vec::with_capacity(n);
-        v.extend_from_slice(&old[..a]);
-        v.extend_from_slice(bytes);
-        v.extend_from_slice(&old[b..]);
-        self.set(&v);
-        self.sel = (a + bytes.len(), a + bytes.len());
-        self.modified = true;
-    }
-}
-static HOST: Mutex<Option<Host>> = Mutex::new(None);
-static SERIAL: Mutex<()> = Mutex::new(());
-fn host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
-    f(HOST.lock().unwrap().as_mut().expect("notepad session"))
-}
-fn packed(a: usize, b: usize) -> isize {
-    ((a & 0xffff) | ((b & 0xffff) << 16)) as isize
-}
-unsafe fn s<'a>(p: *const c_char) -> &'a [u8] {
-    if p.is_null() {
-        &[]
-    } else {
-        CStr::from_ptr(p).to_bytes()
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn SendMessage(_: i32, msg: u16, w: u16, l: isize) -> isize {
-    host(|h| match msg {
-        0x000e => h.len() as isize,
-        0x000c => {
-            h.set(s(l as *const c_char));
-            1
-        }
-        0x000b => 1,
-        0x0115 => 0,
-        0x0400 => packed(h.sel.0, h.sel.1),
-        0x0401 => {
-            let n = h.len();
-            let a = (l as usize & 0xffff).min(n);
-            let b = ((l as usize >> 16) & 0xffff).min(n);
-            h.sel = (a.min(b), a.max(b));
-            0
-        }
-        0x0409 => {
-            h.modified = w != 0;
-            0
-        }
-        0x040b => {
-            if w == 0 {
-                return 0;
-            };
-            h.text[..h.len()]
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| **b == b'\n')
-                .nth(w as usize - 1)
-                .map(|(i, _)| (i + 1) as isize)
-                .unwrap_or(-1)
-        }
-        0x040c => {
-            h.modified = false;
-            1
-        }
-        0x040d => HANDLE as isize,
-        0x0412 => {
-            h.replace(s(l as *const c_char));
-            1
-        }
-        0x0415 => 1,
-        0x0418 => 0,
-        0x0419 => h.text[..(w as usize).min(h.len())]
-            .iter()
-            .filter(|b| **b == b'\n')
-            .count() as isize,
-        _ => 0,
-    })
-}
-#[no_mangle]
-pub unsafe extern "C" fn PostMessage(a: i32, m: u16, w: u16, l: isize) -> isize {
-    SendMessage(a, m, w, l)
-}
-#[no_mangle]
-pub extern "C" fn SetCursor(_: i32) -> i32 {
-    1
-}
-#[no_mangle]
-pub extern "C" fn AlertBox(
-    _: i32,
-    _: *const c_char,
-    _: *const c_char,
-    _: *const c_char,
-    _: i32,
-) -> i32 {
-    host(|h| h.alerts += 1);
-    0
-}
-#[no_mangle]
-pub extern "C" fn LocalReAlloc(_: i32, n: u32, _: i32) -> i32 {
-    if n as usize <= MAX + 1 {
-        HANDLE
-    } else {
-        0
-    }
-}
-#[no_mangle]
-pub extern "C" fn LocalLock(_: i32) -> *mut c_char {
-    host(|h| h.text.as_mut_ptr() as *mut c_char)
-}
-#[no_mangle]
-pub extern "C" fn LocalUnlock(_: i32) -> i32 {
-    1
-}
-#[no_mangle]
-pub extern "C" fn _llseek(_: i32, n: i64, mode: i32) -> i64 {
-    host(|h| {
-        let p = match mode {
-            0 => n,
-            1 => h.pos as i64 + n,
-            2 => h.input.len() as i64 + n,
-            _ => -1,
-        };
-        if p < 0 || p > MAX as i64 + 1 {
-            return -1;
-        }
-        h.pos = p as usize;
-        p
-    })
-}
-#[no_mangle]
-pub unsafe extern "C" fn _lread(_: i32, p: *mut c_char, n: u32) -> u32 {
-    host(|h| {
-        let end = (h.pos + n as usize).min(h.input.len());
-        if end < h.pos {
-            return 0;
-        }
-        let len = end - h.pos;
-        std::ptr::copy_nonoverlapping(h.input[h.pos..end].as_ptr(), p as *mut u8, len);
-        h.pos = end;
-        len as u32
-    })
-}
-#[no_mangle]
-pub unsafe extern "C" fn _lwrite(_: i32, p: *const c_char, n: u32) -> u32 {
-    host(|h| {
-        if n == 0 {
-            h.saved.truncate(h.pos);
-            return 0;
-        }
-        let end = h.pos + n as usize;
-        if end > MAX {
-            return 0;
-        }
-        h.saved.resize(end, 0);
-        std::ptr::copy_nonoverlapping(p as *const u8, h.saved[h.pos..end].as_mut_ptr(), n as usize);
-        h.pos = end;
-        n
-    })
-}
-#[no_mangle]
-pub extern "C" fn _lclose(_: i32) -> i32 {
-    0
-}
-#[no_mangle]
-pub extern "C" fn _lopen(_: *const c_char, _: i32) -> i32 {
-    host(|h| {
-        h.pos = 0;
-        h.saved.clear();
-    });
-    HANDLE
-}
-#[no_mangle]
-pub extern "C" fn _lcreat(a: *const c_char, b: i32) -> i32 {
-    _lopen(a, b)
-}
-#[no_mangle]
-pub extern "C" fn OpenFile(_: *const c_char, _: *mut OFStruct, mode: u32) -> i32 {
-    if mode & 2 != 0 {
-        host(|h| {
-            h.pos = 0;
-            h.saved.clear();
-        });
-    }
-    HANDLE
-}
-#[no_mangle]
-pub extern "C" fn Remove(_: *mut c_char) -> i32 {
-    0
-} // no filesystem deletion exists in this bridge
-#[no_mangle]
-pub extern "C" fn AnsiToOem(a: *mut c_char, _: *mut c_char) -> *mut c_char {
-    a
-}
-#[no_mangle]
-pub extern "C" fn OemToAnsi(a: *mut c_char, _: *mut c_char) -> *mut c_char {
-    a
-}
-#[no_mangle]
-pub extern "C" fn SetScrollPos(_: i32, _: i32, _: i32, _: i32) -> i32 {
-    0
-}
-#[no_mangle]
-pub extern "C" fn InvalidateRect(_: i32, _: *mut std::ffi::c_void, _: i32) -> i32 {
-    1
-}
-#[no_mangle]
-pub extern "C" fn UpdateWindow(_: i32) -> i32 {
-    1
-}
-#[no_mangle]
-pub extern "C" fn CheckSave(_: i32) -> i32 {
-    host(|h| i32::from(!h.modified))
-}
-#[no_mangle]
-pub unsafe extern "C" fn SetTitle(p: *const c_char) {
-    host(|h| h.title = String::from_utf8_lossy(s(p)).into_owned());
-}
-#[no_mangle]
-pub unsafe extern "C" fn lstrlen(p: *const c_char) -> i32 {
-    s(p).len() as i32
-}
-#[no_mangle]
-pub unsafe extern "C" fn lstrcpy(p: *mut c_char, q: *const c_char) -> *mut c_char {
-    let x = s(q);
-    std::ptr::copy(x.as_ptr(), p as *mut u8, x.len());
-    *p.add(x.len()) = 0;
-    p
-}
-#[no_mangle]
-pub unsafe extern "C" fn lstrcat(p: *mut c_char, q: *const c_char) -> *mut c_char {
-    lstrcpy(p.add(s(p).len()), q);
-    p
-}
-#[no_mangle]
-pub unsafe extern "C" fn AnsiPrev(start: *const c_char, p: *mut c_char) -> *mut c_char {
-    if p as usize > start as usize {
-        p.sub(1)
-    } else {
-        p
-    }
-}
-fn eq(a: &[u8], b: &[u8], case: bool) -> bool {
-    if case {
-        a == b
-    } else {
-        a.eq_ignore_ascii_case(b)
-    }
-}
-unsafe fn find(
-    p: *mut c_char,
-    end: Option<*mut c_char>,
-    key: *const c_char,
-    case: bool,
-    rev: bool,
-) -> *mut c_char {
-    let a = s(p);
-    let b = s(key);
-    if b.is_empty() {
-        return std::ptr::null_mut();
-    }
-    let limit = end
-        .map(|x| (x as usize).saturating_sub(p as usize).min(a.len()))
-        .unwrap_or(a.len());
-    let mut it = a
-        .windows(b.len())
-        .enumerate()
-        .filter(|(i, x)| *i < limit && eq(x, b, case));
-    let out = if rev { it.next_back() } else { it.next() };
-    out.map(|(i, _)| p.add(i)).unwrap_or(std::ptr::null_mut())
-}
-#[no_mangle]
-pub unsafe extern "C" fn StrStr(p: *mut c_char, q: *const c_char) -> *mut c_char {
-    find(p, None, q, true, false)
-}
-#[no_mangle]
-pub unsafe extern "C" fn StrStrI(p: *mut c_char, q: *const c_char) -> *mut c_char {
-    find(p, None, q, false, false)
-}
-#[no_mangle]
-pub unsafe extern "C" fn StrRStr(p: *mut c_char, e: *mut c_char, q: *const c_char) -> *mut c_char {
-    find(p, Some(e), q, true, true)
-}
-#[no_mangle]
-pub unsafe extern "C" fn StrRStrI(p: *mut c_char, e: *mut c_char, q: *const c_char) -> *mut c_char {
-    find(p, Some(e), q, false, true)
-}
-#[no_mangle]
-pub unsafe extern "C" fn GetDateTime(t: *mut c_char, d: *mut c_char) {
-    host(|h| {
-        std::ptr::copy_nonoverlapping(h.time.as_ptr(), t, h.time.as_bytes_with_nul().len());
-        std::ptr::copy_nonoverlapping(h.date.as_ptr(), d, h.date.as_bytes_with_nul().len());
-    });
-}
-extern "C" {
-    fn LoadFile(p: *mut c_char) -> i32;
-    fn SaveFile(hwnd: i32, p: *mut c_char, saveas: i32) -> i32;
-    fn New(check: i32);
-    fn Search(key: *mut c_char);
-    fn InsertDateTime(crlf: i32);
-    fn AddExt(p: *mut c_char);
-}
-pub struct Session {
-    _guard: std::sync::MutexGuard<'static, ()>,
+    time: String,
+    date: String,
 }
 impl Session {
-    pub fn new(input: Vec<u8>, title: &str, time: &str, date: &str) -> Result<Self> {
-        if input.len() > MAX || title.len() > 120 || time.len() >= 12 || date.len() >= 11 {
-            return Err("original Notepad limits exceeded".into());
+    pub fn new(mut input: Vec<u8>, title: &str, time: &str, date: &str) -> Result<Self> {
+        if input.len() > MAX
+            || title.len() > 120
+            || time.len() >= 12
+            || date.len() >= 11
+            || title.contains('\0')
+            || time.contains('\0')
+            || date.contains('\0')
+        {
+            return Err("Notepad limits exceeded".into());
         }
-        let guard = SERIAL.lock().unwrap();
-        *HOST.lock().unwrap() = Some(Host::new(input, time, date)?);
-        let session = Self { _guard: guard };
-        unsafe {
-            fp = HANDLE;
-            fUntitled = 1;
-            fCase = 0;
-            fReverse = 0;
-            wEmSetHandle = 0;
-            szUntitled = b"Untitled\0".as_ptr() as *const c_char;
-            szNN = EMPTY.as_ptr() as *const c_char;
-            szCREATEERR = szNN;
-            szWE = szNN;
-            szFTL = szNN;
-            szDiskError = szNN;
-            szINF = szNN;
-            szCFS = szNN;
-            let mut path = CString::new(title)?.into_bytes_with_nul();
-            if LoadFile(path.as_mut_ptr() as *mut c_char) == 0 {
-                return Err("original LoadFile failed".into());
+        for b in &mut input {
+            if *b == 0 {
+                *b = b' ';
             }
+        }
+        let log = input.starts_with(b".LOG");
+        let mut session = Self {
+            text: input,
+            sel: (0, 0),
+            title: title.to_owned(),
+            modified: false,
+            time: time.to_owned(),
+            date: date.to_owned(),
+        };
+        if log {
+            let end = session.text.len();
+            session.sel = (end, end);
+            session.replace(b"\r\n");
+            session.date();
+            session.replace(b"\r\n");
         }
         Ok(session)
     }
     pub fn text(&self) -> Vec<u8> {
-        host(|h| h.bytes())
+        self.text.clone()
     }
     pub fn selection(&self) -> (usize, usize) {
-        host(|h| h.sel)
+        self.sel
     }
     pub fn title(&self) -> String {
-        host(|h| h.title.clone())
+        self.title.clone()
     }
     pub fn modify(&self) -> bool {
-        host(|h| h.modified)
+        self.modified
     }
     pub fn set_selection(&mut self, a: usize, b: usize) {
-        host(|h| {
-            let n = h.len();
-            h.sel = (a.min(b).min(n), a.max(b).min(n));
-        });
+        let n = self.text.len();
+        self.sel = (a.min(b).min(n), a.max(b).min(n));
     }
     pub fn search(&mut self, key: &str, case: bool, reverse: bool) -> Result<bool> {
-        if key.len() > 31 || key.is_empty() || !key.is_ascii() {
+        if key.len() > 31 || key.is_empty() || !key.is_ascii() || key.contains('\0') {
             return Err("search key must be 1..31 ASCII bytes".into());
         }
-        let mut key = CString::new(key)?.into_bytes_with_nul();
-        let before = host(|h| h.alerts);
-        unsafe {
-            fCase = i32::from(case);
-            fReverse = i32::from(reverse);
-            Search(key.as_mut_ptr() as *mut c_char);
+        let key = key.as_bytes();
+        let mut candidates = self.text.windows(key.len()).enumerate().filter(|(i, w)| {
+            (if reverse {
+                *i < self.sel.0
+            } else {
+                *i >= self.sel.1
+            }) && if case {
+                *w == key
+            } else {
+                w.eq_ignore_ascii_case(key)
+            }
+        });
+        let hit = if reverse {
+            candidates.next_back()
+        } else {
+            candidates.next()
+        };
+        if let Some((i, _)) = hit {
+            self.sel = (i, i + key.len());
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(before == host(|h| h.alerts))
     }
     pub fn replace(&mut self, bytes: &[u8]) {
-        host(|h| h.replace(bytes));
+        let (a, b) = self.sel;
+        if self.text.len() - (b - a) + bytes.len() > MAX || bytes.contains(&0) {
+            return;
+        }
+        self.text.splice(a..b, bytes.iter().copied());
+        self.sel = (a + bytes.len(), a + bytes.len());
+        self.modified = true;
     }
     pub fn new_doc(&mut self) -> bool {
-        unsafe { New(1) };
-        unsafe { fUntitled != 0 }
+        if self.modified {
+            return false;
+        }
+        self.text.clear();
+        self.sel = (0, 0);
+        self.title = "Untitled".into();
+        true
     }
     pub fn date(&mut self) {
-        unsafe { InsertDateTime(0) }
+        let stamp = format!("{}  {}", self.time, self.date);
+        self.replace(stamp.as_bytes());
     }
     pub fn original_save(&mut self, name: &str) -> Result<Vec<u8>> {
-        if name.len() > 120 {
-            return Err("filename too long".into());
+        if name.len() > 120 || name.contains('\0') {
+            return Err("filename too long or invalid".into());
         }
-        let mut path = CString::new(name)?.into_bytes_with_nul();
-        if unsafe { SaveFile(2, path.as_mut_ptr() as *mut c_char, 1) } == 0 {
-            return Err("original SaveFile failed".into());
-        }
-        Ok(host(|h| h.saved.clone()))
-    }
-}
-impl Drop for Session {
-    fn drop(&mut self) {
-        HOST.lock().unwrap().take();
+        self.modified = false;
+        self.title = name.to_owned();
+        Ok(self.text.clone())
     }
 }
 pub fn add_extension(name: &str) -> Result<String> {
-    if name.len() > 120 || !name.is_ascii() || name.as_bytes().contains(&0) {
+    if name.len() > 120 || !name.is_ascii() || name.contains('\0') {
         return Err("filename limit".into());
     }
-    let mut b = [0u8; 128];
-    b[..name.len()].copy_from_slice(name.as_bytes());
-    unsafe { AddExt(b.as_mut_ptr() as *mut c_char) };
-    Ok(String::from_utf8(
-        b[..b.iter().position(|x| *x == 0).unwrap_or(128)].to_vec(),
-    )?)
+    let base = name.rsplit(['/', '\\', ':']).next().unwrap_or(name);
+    Ok(if base.contains('.') {
+        name.to_owned()
+    } else {
+        format!("{name}.TXT")
+    })
 }
 pub fn proof() -> Result<()> {
     let mut session = Session::new(
@@ -845,7 +469,7 @@ pub fn run_x11(
                             {
                                 Ok(()) => "Saved new file".into(),
                                 Err(e) => {
-                                    host(|h| h.modified = true);
+                                    session.modified = true;
                                     format!("Save: {e}")
                                 }
                             }
@@ -927,7 +551,7 @@ pub fn run_x11(
                                 {
                                     Ok(()) => "Saved new file".into(),
                                     Err(e) => {
-                                        host(|h| h.modified = true);
+                                        session.modified = true;
                                         format!("Save: {e}")
                                     }
                                 }

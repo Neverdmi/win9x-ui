@@ -26,7 +26,7 @@ use x11rb::{
 type Res<T> = Result<T, Box<dyn Error>>;
 fn demo() {
     host::reset();
-    host::feed(b"Terminal scratch transcript\r\n\x1b[1mOriginal ANSI handler\x1b[0m\r\nTab:\tcolumn 8\r\n\x1b[6;3HCursor moved by original CSI parser\r\nType here: ");
+    host::feed(b"Terminal scratch transcript\r\n\x1b[1mANSI terminal handler\x1b[0m\r\nTab:\tcolumn 8\r\n\x1b[6;3HCursor moved by native CSI parser\r\nType here: ");
 }
 fn proof() {
     host::reset();
@@ -142,7 +142,7 @@ fn draw(p: &Paint<'_>, state: &State, live: bool) -> Res<()> {
     for r in 0..host::ROWS {
         let row = host::row(r);
         let y = 40 + r as i16 * 16;
-        // Consecutive equal attributes form render runs. Original text cells and
+        // Consecutive equal attributes form render runs. Text cells and
         // attributes are not reconstructed from a screenshot.
         let mut col = 0usize;
         while col < host::COLS {

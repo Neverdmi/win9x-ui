@@ -210,7 +210,7 @@ impl Shell {
 }
 
 // Shell programs may emit arbitrary bytes. Present only the supported ANSI
-// subset to the original bounded Win16 parser; ignore unsupported private
+// subset to the bounded Rust terminal parser; ignore unsupported private
 // modes and string controls in their entirety, never treat them as input.
 #[derive(Default)]
 #[cfg(target_os = "linux")]
@@ -276,7 +276,7 @@ impl Output {
                     if b == 27 {
                         Escape
                     } else if (0x40..=0x7e).contains(&b) {
-                        // The historical parser supports bounded numeric CSI.
+                        // The terminal parser supports bounded numeric CSI.
                         let good = seq.iter().all(|b| b.is_ascii_digit() || *b == b';')
                             && seq.split(|b| *b == b';').all(|n| n.len() <= 3)
                             && seq.iter().filter(|b| **b == b';').count() <= 8;

@@ -7,6 +7,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y build-essential python3 xvfb xauth libx11-6 libxfixes3 libxtst6
+      - run: python3 tools/check-resource-only.py
       - run: cargo fmt --check
       - run: cargo test --locked --no-default-features
       - run: cargo test --locked --no-default-features --features x11
@@ -22,3 +23,5 @@ jobs:
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-progman-input.py "$PWD/target/release/progman-group"
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-notepad-input.py "$PWD/target/release/accessory-notepad"
       - run: python3 tools/test-winfile-modern.py "$PWD/local-original/core/shell/winfile" "$PWD/target/release/winfile-native"
+      - run: xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' python3 tools/test-rust-desktop.py "$PWD/target/release"
+      - run: xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 tools/test-pbrush-recorder-rust.py "$PWD/local-original" "$PWD/target/release/pbrush-native" "$PWD/target/release/recorder-native"

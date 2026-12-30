@@ -1,8 +1,8 @@
 # win31-linux
 
-Experimental native Linux port of the Windows 3.x graphical shell, with new Rust host components and locally compiled original application routines.
+Experimental native Rust Linux desktop using the Windows 3.x graphical shell resources and native Linux facilities.
 
-This is a source-port project, not a theme, a re-creation of screenshots, or Win16 binary emulation. The new host code links individual original routines from the Windows 3.x source tree. The selected source and resource inputs used by the full native build are under `local-original/`. They remain third-party material; their presence does not establish a redistribution license. Generated C objects and original-linked binaries are not included. Standard Rust-only builds do not need the original files.
+The current implementation is Rust, not Win16 binary emulation and not a link against original Microsoft implementation code. The resource inputs under `local-original/` retain bitmap artwork, icons, cursor shapes, dialogs, menu/string tables, and necessary numeric ID/geometry/palette data. Original C and executable assembler bodies are removed from this checkout. The retained resources remain third-party material; their presence does not establish a redistribution license. The build never downloads, compiles, or links legacy source code.
 
 ## What runs now (X11)
 
@@ -10,19 +10,19 @@ The complete application inventory and individual milestone limitations are trac
 
 | Component | Native proof and current scope |
 |---|---|
-| Program Manager | Original menu resources, original New dialog procedure, original group layout/hit testing, external ICO drawing and explicit native app launches |
-| File Manager | Original sorting/filtering, real Linux HOME and path entry, directory navigation, copy/move/rename/create/delete with confirmation, bounded file preview |
-| Task Manager | Original task-selection/action handlers, click-to-focus, persistent Task List, minimized-window restore |
-| Control Panel | Original applet enumeration, icon resources and activation; original keyboard dialog with local preview/commit/cancel |
-| Clock | Original drawing routines and geometry table, live analog clock with native X11 output |
-| Notepad | Original load/save/search/new/date logic with native text editing; explicit create-new output |
-| Print Manager | Original command handling on an isolated scratch queue, native X11 resource-driven view |
-| USER/GDI | Original dialog navigation, pen selection, frame, caption, button and client-area calculation in a Rust host |
-| Clipboard Viewer | Original format selection, dynamic menu and text wrapping on private scratch data |
-| Calculator | Original key hit testing, command dispatcher and decimal/scientific arithmetic |
+| Program Manager | Original menu resources and native Rust New dialog, group layout/hit testing, ICO drawing and explicit native app launches |
+| File Manager | Native sorting/filtering, real Linux HOME and path entry, directory navigation, copy/move/rename/create/delete with confirmation, bounded file preview |
+| Task Manager | Native task-selection/action handlers, click-to-focus, persistent Task List, minimized-window restore |
+| Control Panel | Native applet enumeration, original icon resources and keyboard dialog with preview/commit/cancel |
+| Clock | Native drawing routines using original geometry data, live analog clock with native X11 output |
+| Notepad | Native load/save/search/new/date logic with native text editing; explicit create-new output |
+| Print Manager | Native command handling on an isolated scratch queue, native X11 resource-driven view |
+| USER/GDI | Rust dialog navigation, pen selection, frame, caption, button and client-area calculation |
+| Clipboard Viewer | Native format selection, dynamic menu and text wrapping on private scratch data |
+| Calculator | Native key hit testing, command dispatcher and decimal/scientific arithmetic |
 | X11 session host | Native window mapping, lifecycle, original USER frames, drag and cooperative close; ten simultaneous windows tested |
 
-The verified session launches multiple applications through actual Program Manager group hit-testing. This is not yet a complete replacement desktop: some advanced non-client controls, original font mapping, full application commands, file operations, printing, clipboard, MDI, and native Wayland remain incomplete. The X11 applications can use Xwayland when available.
+The verified session launches multiple applications through native Program Manager group hit-testing. This is not yet a complete replacement desktop: some advanced non-client controls, original font mapping, full application commands, file operations, printing, clipboard, MDI, and native Wayland remain incomplete. The X11 applications can use Xwayland when available.
 
 ## Build and start the full X11 desktop (Debian x86-64)
 
@@ -39,15 +39,11 @@ cargo build --locked --release
 sudo install -m 755 target/release/winui /usr/local/bin/winui
 ```
 
-Cargo compiles the shared Rust library only once, prepares original C objects
-internally, and links each executable with its own object. No separate build
-commands or manual linker arguments are needed. Interrupted builds can be
-continued with the same Cargo command.
+Cargo compiles the Rust library and each application directly, without a legacy C/ASM preparation step or native object files. Interrupted builds can be continued with the same Cargo command.
 
-To build only the independent Rust host without the native application objects,
+To build only the small X11 host,
 use `cargo build --locked --release --no-default-features --features x11`.
-The legacy development builder remains available when working on individual
-components.
+The optional `tools/local-desktop.py build` compatibility wrapper also calls Cargo directly. See [Rust-only migration](docs/rust-only.md).
 
 At a **local text console**, start a real Xorg desktop:
 

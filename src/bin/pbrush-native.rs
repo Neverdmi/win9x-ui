@@ -1,6 +1,6 @@
 #[path = "../pbrush.rs"]
 mod pbrush;
-use pbrush::{original, Bitmap, Editor, PaintResources, Point, ToolKind};
+use pbrush::{raster, Bitmap, Editor, PaintResources, Point, ToolKind};
 use std::{error::Error, path::PathBuf};
 use win31_linux::model::{Action, Rect, State};
 use x11rb::{
@@ -203,7 +203,7 @@ impl Display {
             0,
         )?;
         if show_tools {
-            let toolbar = original::highlight(&r.toolbar, tool)?;
+            let toolbar = raster::highlight(&r.toolbar, tool)?;
             self.image(TX, TY, &toolbar)?;
             let w = toolbar.width as i16;
             let h = toolbar.height as i16;
@@ -341,7 +341,7 @@ fn smoke(r: &PaintResources, e: &mut Editor) -> R<()> {
         ),
         (ToolKind::Brush, p(340, 20), p(365, 45), Some(p(340, 20))),
     ] {
-        if !original::draw(e, r, tool(kind), &[a, b], kind == ToolKind::Line, false)? {
+        if !raster::draw(e, r, tool(kind), &[a, b], kind == ToolKind::Line, false)? {
             return Err(format!("no draw for {kind:?}").into());
         }
         if let Some(p) = inside {
@@ -352,7 +352,7 @@ fn smoke(r: &PaintResources, e: &mut Editor) -> R<()> {
         n += 1;
     }
     let before = e.canvas.pixels.clone();
-    if original::draw(
+    if raster::draw(
         e,
         r,
         tool(ToolKind::Line),
@@ -364,16 +364,16 @@ fn smoke(r: &PaintResources, e: &mut Editor) -> R<()> {
         return Err("cancel changed canvas".into());
     }
     e.foreground = 12;
-    if !original::draw(e, r, tool(ToolKind::Flood), &[p(100, 40)], false, false)?
+    if !raster::draw(e, r, tool(ToolKind::Flood), &[p(100, 40)], false, false)?
         || e.pixel(p(100, 40)) != r.color(12)
     {
-        return Err("original fill failed".into());
+        return Err("fill failed".into());
     }
     if !e.undo() || e.canvas.pixels != before {
         return Err("undo failed".into());
     }
     e.thickness = 2;
-    if !original::draw(
+    if !raster::draw(
         e,
         r,
         tool(ToolKind::Erase),
@@ -384,18 +384,20 @@ fn smoke(r: &PaintResources, e: &mut Editor) -> R<()> {
     {
         return Err("eraser failed".into());
     }
-    let toolbar = original::highlight(&r.toolbar, tool(ToolKind::Oval))?;
+    let toolbar = raster::highlight(&r.toolbar, tool(ToolKind::Oval))?;
     if toolbar.pixels == r.toolbar.pixels {
-        return Err("original toolbar selection failed".into());
+        return Err("toolbar selection failed".into());
     }
-    println!("PBRUSH_ORIGINAL_DRAW_PASS shape/stroke={n} flood/undo/erase/cancel and original toolbar highlight");
+    println!(
+        "PBRUSH_RUST_DRAW_PASS shape/stroke={n} flood/undo/erase/cancel and toolbar highlight"
+    );
     Ok(())
 }
 fn main() -> R<()> {
     let mut a = std::env::args().skip(1);
     let root = a
         .next()
-        .ok_or("usage: pbrush-native PBRUSH_SOURCE [--smoke | --scratch-out PATH]")?;
+        .ok_or("usage: pbrush-native PBRUSH_RESOURCES [--smoke | --scratch-out PATH]")?;
     let option = a.next();
     let smoke_mode = option.as_deref() == Some("--smoke");
     let out = if option.as_deref() == Some("--scratch-out") {
@@ -493,7 +495,7 @@ fn main() -> R<()> {
                     let candidate = row * 2 + col;
                     if resources.tools.get(candidate).and_then(|v| *v).is_some() {
                         tool = candidate;
-                        status = format!("Original tool {tool}");
+                        status = format!("Native tool {tool}");
                     } else {
                         status = format!("Tool {candidate} not ported yet");
                     }
@@ -547,10 +549,10 @@ fn main() -> R<()> {
                     points.push(p);
                 }
                 let shift = e.state.contains(KeyButMask::SHIFT);
-                match original::draw(&mut editor, &resources, tool, &points, shift, false) {
+                match raster::draw(&mut editor, &resources, tool, &points, shift, false) {
                     Ok(true) => {
                         status = format!(
-                            "Original draw tool {tool}, updated regions {}",
+                            "Native draw tool {tool}, updated regions {}",
                             editor.dirty.len()
                         );
                         println!("PBRUSH_DRAW tool={tool} operation={}", editor.operations);

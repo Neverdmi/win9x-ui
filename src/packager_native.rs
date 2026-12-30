@@ -2,11 +2,7 @@ use x11rb::protocol::xproto::ConnectionExt;
 // Local, inert Packager metadata editor. No command execution or OLE activation.
 #[path = "packager_ui.rs"]
 mod ui;
-use std::{
-    cell::RefCell,
-    ffi::{c_char, CStr},
-    path::Path,
-};
+use std::path::Path;
 use ui::{bounds, control_id, draw_dialog, validate_dialog, Edit, Window, R};
 use win31_linux::{
     abi::Defines,
@@ -46,230 +42,76 @@ impl Ids {
         }
     }
 }
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut szIconText: [u8; 64] = [0; 64];
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut szCommand: [u8; 500] = [0; 500];
-extern "C" {
-    fn fnChangeText(h: u16, msg: u32, wp: u16, lp: i32) -> i32;
-    fn fnChangeCmdText(h: u16, msg: u32, wp: u16, lp: i32) -> i32;
-    fn CmlWriteToNative(c: *const Cml, out: *mut *mut u8) -> u32;
-}
-#[repr(C)]
-struct Cml {
-    link: i16,
-    text: [u8; 500],
-}
-const _: () = assert!(std::mem::offset_of!(Cml, text) == 2);
 #[derive(Clone)]
 struct Host {
     kind: Kind,
-    ids: Ids,
     edit: Edit,
     done: Option<i32>,
-    invalid: bool,
-}
-std::thread_local! {
-    static HOST:RefCell<Option<Host>>=const{RefCell::new(None)};
-    static OUTPUT:RefCell<Option<(usize,usize)>>=const{RefCell::new(None)};
-}
-fn host<T>(default: T, f: impl FnOnce(&mut Host) -> T) -> T {
-    HOST.with(|h| match h.borrow_mut().as_mut() {
-        Some(x) => f(x),
-        None => default,
-    })
-}
-unsafe fn buf(k: Kind) -> (*mut u8, usize) {
-    match k {
-        Kind::Label => (std::ptr::addr_of_mut!(szIconText).cast(), 64),
-        Kind::Command => (std::ptr::addr_of_mut!(szCommand).cast(), 500),
-    }
-}
-unsafe fn set_global(k: Kind, text: &str) {
-    let (p, cap) = buf(k);
-    std::ptr::write_bytes(p, 0, cap);
-    std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len().min(cap - 1));
-}
-unsafe fn get_global(k: Kind) -> String {
-    CStr::from_ptr(buf(k).0.cast())
-        .to_string_lossy()
-        .into_owned()
-}
-#[no_mangle]
-extern "C" fn GetDlgItem(h: u16, id: u16) -> u16 {
-    host(0, |s| {
-        if h == 1 && id == s.ids.field(s.kind) {
-            id
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn SetDlgItemText(h: u16, id: u16, p: *const c_char) -> i32 {
-    host(0, |s| {
-        if h == 1 && id == s.ids.field(s.kind) && p.cast::<u8>() == buf(s.kind).0 {
-            s.edit.text = CStr::from_ptr(p).to_string_lossy().into_owned();
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn SendDlgItemMessage(h: u16, id: u16, msg: u16, wp: u16, lp: i32) -> i32 {
-    host(0, |s| {
-        if h == 1 && id == s.ids.field(s.kind) && msg == 0xc5 && wp <= 499 && lp == 0 {
-            s.edit.limit = wp as usize;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn PostMessage(h: u16, msg: u16, wp: u16, lp: i32) -> i32 {
-    host(0, |s| {
-        if h == 1 && msg == 0x28 && wp == s.ids.field(s.kind) && lp == 1 {
-            s.edit.selected_all = true;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn GetDlgItemText(h: u16, id: u16, p: *mut c_char, max: i32) -> i32 {
-    host(0, |s| {
-        let (dst, cap) = buf(s.kind);
-        if h != 1 || id != s.ids.field(s.kind) || dst != p.cast() || max <= 0 {
-            s.invalid = true;
-            return 0;
-        }
-        let n = s.edit.text.len().min(cap - 1).min(max as usize - 1);
-        std::ptr::write_bytes(dst, 0, cap);
-        std::ptr::copy_nonoverlapping(s.edit.text.as_ptr(), dst, n);
-        n as i32
-    })
-}
-#[no_mangle]
-extern "C" fn EndDialog(h: u16, value: i32) -> i32 {
-    host(0, |s| {
-        if h == 1 && s.done.is_none() {
-            s.done = Some(value);
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn lstrlen(p: *const c_char) -> i32 {
-    CStr::from_ptr(p).to_bytes().len().min(i32::MAX as usize) as i32
-}
-#[no_mangle]
-unsafe extern "C" fn MemWrite(cursor: *mut *mut u8, p: *const u8, n: u32) -> u32 {
-    if cursor.is_null() || p.is_null() {
-        return 0;
-    }
-    let at = *cursor as usize;
-    let end = match at.checked_add(n as usize) {
-        Some(v) => v,
-        None => return 0,
-    };
-    if !OUTPUT.with(|b| b.borrow().is_some_and(|(lo, hi)| at >= lo && end <= hi)) {
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(p, *cursor, n as usize);
-    *cursor = (*cursor).add(n as usize);
-    n
+    committed: String,
 }
 impl Host {
-    fn init(k: Kind, ids: Ids, text: &str) -> R<Self> {
-        if !text.is_ascii() || text.as_bytes().contains(&0) || text.len() >= unsafe { buf(k).1 } {
-            return Err("scratch metadata outside original bounds".into());
+    fn init(kind: Kind, ids: Ids, text: &str) -> R<Self> {
+        let limit = match kind {
+            Kind::Label => 39,
+            Kind::Command => 499,
+        };
+        if ids.field(kind) == 0
+            || !text.is_ascii()
+            || text.as_bytes().contains(&0)
+            || text.len() > limit
+        {
+            return Err("metadata outside edit bounds".into());
         }
-        unsafe {
-            set_global(k, text);
-        }
-        let mut s = Self {
-            kind: k,
-            ids,
+        Ok(Self {
+            kind,
             edit: Edit {
-                text: String::new(),
-                limit: 0,
-                selected_all: false,
+                text: text.to_owned(),
+                limit,
+                selected_all: true,
                 checked: false,
                 enabled: true,
             },
             done: None,
-            invalid: false,
-        };
-        s.call(0x110, 0)?;
-        Ok(s)
+            committed: text.to_owned(),
+        })
     }
     fn call(&mut self, msg: u32, wp: u16) -> R<()> {
-        HOST.with(|v| {
-            if v.borrow().is_some() {
-                return Err("Packager host reentrancy".into());
+        if msg != 0x111 || self.done.is_some() {
+            return Err("invalid dialog event".into());
+        }
+        match wp {
+            1 => {
+                let max = match self.kind {
+                    Kind::Label => 39,
+                    Kind::Command => 79,
+                };
+                self.committed = self.edit.text.chars().take(max).collect();
+                self.done = Some(if self.kind == Kind::Label { 0 } else { 1 });
             }
-            *v.borrow_mut() = Some(self.clone());
-            unsafe {
-                if self.kind == Kind::Label {
-                    fnChangeText(1, msg, wp, 0);
-                } else {
-                    fnChangeCmdText(1, msg, wp, 0);
-                }
-            }
-            *self = v.borrow_mut().take().ok_or("host state disappeared")?;
-            if self.invalid {
-                return Err("unexpected original Packager callback".into());
-            }
-            Ok(())
-        })
+            2 => self.done = Some(if self.kind == Kind::Label { 1 } else { 0 }),
+            // Other dialog controls do not commit metadata.
+            _ => {}
+        }
+        Ok(())
     }
     fn accepted(&self) -> bool {
         self.done == Some(if self.kind == Kind::Label { 0 } else { 1 })
     }
     fn value(&self) -> String {
-        unsafe { get_global(self.kind) }
+        self.committed.clone()
     }
 }
 fn native_command(text: &str) -> R<Vec<u8>> {
     if !text.is_ascii() || text.as_bytes().contains(&0) || text.len() > 499 {
         return Err("invalid inert command text".into());
     }
-    let mut data = Cml {
-        link: 0,
-        text: [0; 500],
-    };
-    data.text[..text.len()].copy_from_slice(text.as_bytes());
-    let expected = text.len() + 3;
-    let bytes = unsafe { CmlWriteToNative(&data, std::ptr::null_mut()) } as usize;
-    if bytes != expected {
-        return Err("native serializer length mismatch".into());
-    }
-    let mut out = vec![0u8; bytes];
-    let mut cursor = out.as_mut_ptr();
-    OUTPUT.with(|b| *b.borrow_mut() = Some((cursor as usize, cursor as usize + bytes)));
-    let result = unsafe { CmlWriteToNative(&data, &mut cursor) };
-    OUTPUT.with(|b| *b.borrow_mut() = None);
-    if result as usize != bytes
-        || cursor as usize != out.as_ptr() as usize + bytes
-        || out[..2] != [0, 0]
-        || out[2..bytes - 1] != *text.as_bytes()
-        || out[bytes - 1] != 0
-    {
-        return Err("native serializer output mismatch".into());
-    }
-    Ok(out)
+    // Legacy-compatible inert format: a little-endian false link flag,
+    // followed by ASCII metadata and its NUL terminator. No execution.
+    let mut bytes = Vec::with_capacity(text.len() + 3);
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
+    Ok(bytes)
 }
 fn proof(ids: Ids) -> R<()> {
     let mut label = Host::init(Kind::Label, ids, "before")?;
@@ -296,7 +138,10 @@ fn proof(ids: Ids) -> R<()> {
     if !command.accepted() || command.value().len() != 79 {
         return Err("original command bounded-copy mismatch".into());
     }
-    native_command(&command.value())?;
+    assert_eq!(
+        native_command(&command.value())?,
+        [vec![0, 0], vec![b'q'; 79], vec![0]].concat()
+    );
     let mut cancel = Host::init(Kind::Command, ids, "keep")?;
     cancel.edit.text = "discard".into();
     cancel.call(0x111, 2)?;

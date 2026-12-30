@@ -1,17 +1,12 @@
 # Native Character Map
 
-Four unchanged local original routines execute directly: the grid coordinate hit test, selected edit text extraction, Copy, and rich-text clipboard generation. The Rust native X11 host reads the original dialog geometry/control names and string resources at runtime. Its original 32×7 grid covers the original character range. A small X core font selector cycles installed fixture fonts (fixed, 6x13, 9x15 when available); the X core font rendering differs from Win16 ANSI/TrueType rasterization. Select appends a glyph to the process-local character buffer; Copy executes the genuine selection and RTF encoding code in a scratch clipboard model, not the operating system clipboard. The format and plain bytes are logged for testing. Help and original magnification/window procedure are not ported yet.
+Independent Rust implements the 32x7 (224-character) grid, coordinate clamping, selected/whole edit-buffer copying and RTF escaping. The native X11 host retains original resource geometry, control labels and strings. The small X core font selector cycles available fonts; rasterization differs from Win16. Copy uses a process-local clipboard model, not OS clipboard. Help and original magnification/window procedure remain unported.
 
 ```sh
-root=/absolute/path/to/local/win31
-private=/absolute/path/to/private-charmap
-python3 tools/prepare-charmap.py "$root" "$private"
-export CARGO_TARGET_DIR="$private/target"
-export RUSTFLAGS="-C link-arg=$private/charmap-local.o"
-cargo build --locked --release --features original-charmap --bin charmap-native
-"$CARGO_TARGET_DIR/release/charmap-native" "$root/apps/charmap" --proof
-"$CARGO_TARGET_DIR/release/charmap-native" "$root/apps/charmap" --smoke
-"$CARGO_TARGET_DIR/release/charmap-native" "$root/apps/charmap" --x11
+cargo build --locked --release --no-default-features --features original-charmap --bin charmap-native
+./target/release/charmap-native local-original/apps/charmap --proof
+xvfb-run -a ./target/release/charmap-native local-original/apps/charmap --smoke
+./target/release/charmap-native local-original/apps/charmap --x11
 ```
 
-Proof covers 224 original grid cells, bounds, selected text, rich-text escaped syntax and high byte, whole text, empty text and rejected clipboard-open behavior. A separate X11 event test selected the ASCII A cell, clicked Select, clicked Copy, and closed the dialog; the original copied byte was 65. All original material and built ELF stay outside Git.
+Proof covers all 224 grid cells, bounds, selected text, RTF escaped syntax and high byte, whole copy, empty and rejected clipboard-open behavior. No original executable code is linked.

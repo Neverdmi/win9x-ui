@@ -1,10 +1,7 @@
-//! Original Minesweeper core adapter with runtime original bitmap resources.
-//! All game-state transitions execute the original linked RTNS.C routines.
-#![allow(non_snake_case, non_upper_case_globals)]
+//! Independent native Minesweeper rules using historic bitmap resources.
 use std::{
     error::Error,
     path::Path,
-    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use win31_linux::{
@@ -18,75 +15,6 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-#[repr(C)]
-struct Pref {
-    game_type: i32,
-    mines: i32,
-    height: i32,
-    width: i32,
-    x_window: i32,
-    y_window: i32,
-    sound: i32,
-    mark: i32,
-    tick: i32,
-    menu: i32,
-    color: i32,
-    times: [i32; 3],
-    begin: [i32; 32],
-    inter: [i32; 32],
-    expert: [i32; 32],
-}
-extern "C" {
-    static mut Preferences: Pref;
-    static mut xBoxMac: i32;
-    static mut yBoxMac: i32;
-    static mut dxWindow: i32;
-    static mut dyWindow: i32;
-    static mut rgBlk: [i8; 864];
-    static mut cBombLeft: i32;
-    static mut cBoxVisit: i32;
-    static mut cBoxVisitMac: i32;
-    static mut cSec: i32;
-    static mut iButtonCur: i32;
-    static mut xCur: i32;
-    static mut yCur: i32;
-    fn StartGame();
-    fn DoTimer();
-    fn TrackMouse(x: i32, y: i32);
-    fn MakeGuess(x: i32, y: i32);
-    fn DoButton1Up();
-    fn srand(seed: u32);
-}
-#[no_mangle]
-pub static mut fBlock: i32 = 0;
-#[no_mangle]
-pub static mut fStatus: i32 = 0;
-#[no_mangle]
-pub extern "C" fn DisplayBlk(_: i32, _: i32) {}
-#[no_mangle]
-pub extern "C" fn DisplayGrid() {}
-#[no_mangle]
-pub extern "C" fn DisplayButton(_: i32) {}
-#[no_mangle]
-pub extern "C" fn DisplayTime() {}
-#[no_mangle]
-pub extern "C" fn DisplayBombCount() {}
-#[no_mangle]
-pub extern "C" fn PlayTune(_: i32) {} // Sound deliberately omitted.
-#[no_mangle]
-pub extern "C" fn KillTune() {}
-#[no_mangle]
-pub extern "C" fn DoEnterName() {}
-#[no_mangle]
-pub extern "C" fn DoDisplayBest() {}
-#[no_mangle]
-pub extern "C" fn AdjustWindow(_: i32) {
-    unsafe {
-        dxWindow = xBoxMac * 16 + 24;
-        dyWindow = yBoxMac * 16 + 67;
-    }
-}
-static SERIAL: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Beginner,
@@ -120,139 +48,240 @@ pub struct Snapshot {
     pub button: u16,
     pub status: Status,
 }
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    mine: bool,
+    mark: u8,
+    open: bool,
+}
 pub struct Game {
-    _guard: std::sync::MutexGuard<'static, ()>,
+    rng: u64,
     level: Level,
+    width: u16,
+    height: u16,
+    mines: i32,
+    board: Vec<Cell>,
+    visited: i32,
+    seconds: i32,
+    marks: bool,
+    status: Status,
+    exploded: Option<usize>,
 }
 impl Game {
     pub fn new(seed: u32, level: Level) -> Self {
-        let guard = SERIAL.lock().unwrap();
-        unsafe {
-            Preferences = Pref {
-                game_type: 0,
-                mines: 10,
-                height: 8,
-                width: 8,
-                x_window: 0,
-                y_window: 0,
-                sound: 0,
-                mark: 1,
-                tick: 0,
-                menu: 0,
-                color: 1,
-                times: [999; 3],
-                begin: [0; 32],
-                inter: [0; 32],
-                expert: [0; 32],
-            };
-            srand(seed);
-        }
-        let mut game = Self {
-            _guard: guard,
+        let mut g = Self {
+            rng: u64::from(seed),
             level,
+            width: 0,
+            height: 0,
+            mines: 0,
+            board: vec![],
+            visited: 0,
+            seconds: 0,
+            marks: true,
+            status: Status::Playing,
+            exploded: None,
         };
-        game.reset(level);
-        game
+        g.reset(level);
+        g
+    }
+    fn random(&mut self, n: usize) -> usize {
+        self.rng = self.rng.wrapping_add(0x9e3779b97f4a7c15);
+        let z = (self.rng ^ (self.rng >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
     }
     pub fn reset(&mut self, level: Level) {
+        let (_, w, h, n) = level.values();
         self.level = level;
-        let (t, w, h, n) = level.values();
-        unsafe {
-            Preferences.game_type = t;
-            Preferences.width = w;
-            Preferences.height = h;
-            Preferences.mines = n;
-            fBlock = 0;
-            xCur = -1;
-            yCur = -1;
-            StartGame();
+        self.width = w as u16;
+        self.height = h as u16;
+        self.mines = n;
+        self.board = vec![Cell::default(); (w * h) as usize];
+        self.visited = 0;
+        self.seconds = 0;
+        self.status = Status::Playing;
+        self.exploded = None;
+        let mut locations: Vec<usize> = (0..self.board.len()).collect();
+        for i in 0..n as usize {
+            let j = i + self.random(locations.len() - i);
+            locations.swap(i, j);
+            self.board[locations[i]].mine = true;
         }
     }
     pub fn level(&self) -> Level {
         self.level
     }
     pub fn toggle_marks(&mut self) {
-        unsafe {
-            Preferences.mark ^= 1;
+        self.marks = !self.marks;
+    }
+    fn index(&self, x: u16, y: u16) -> Option<usize> {
+        if x == 0 || y == 0 || x > self.width || y > self.height {
+            None
+        } else {
+            Some((y as usize - 1) * self.width as usize + x as usize - 1)
         }
+    }
+    fn neighbours(&self, i: usize) -> Vec<usize> {
+        let w = self.width as usize;
+        let x = i % w;
+        let y = i / w;
+        let mut v = Vec::with_capacity(8);
+        for yy in y.saturating_sub(1)..=(y + 1).min(self.height as usize - 1) {
+            for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                let j = yy * w + xx;
+                if j != i {
+                    v.push(j);
+                }
+            }
+        }
+        v
+    }
+    fn adjacent(&self, i: usize) -> u8 {
+        self.neighbours(i)
+            .iter()
+            .filter(|&&n| self.board[n].mine)
+            .count() as u8
     }
     pub fn snapshot(&self) -> Snapshot {
-        unsafe {
-            let (w, h) = (xBoxMac as u16, yBoxMac as u16);
-            let mut cells = Vec::with_capacity(w as usize * h as usize);
-            for y in 1..=h {
-                for x in 1..=w {
-                    cells.push((rgBlk[(y as usize) * 32 + x as usize] as u8) & 31);
-                }
-            }
-            Snapshot {
-                width: w,
-                height: h,
-                cells,
-                bombs_left: cBombLeft,
-                visited: cBoxVisit,
-                target: cBoxVisitMac,
-                seconds: cSec,
-                button: iButtonCur as u16,
-                status: if fStatus & 1 != 0 {
-                    Status::Playing
-                } else if iButtonCur == 3 {
-                    Status::Won
+        let cells = self
+            .board
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if self.exploded == Some(i) {
+                    12
+                } else if c.open {
+                    self.adjacent(i)
+                } else if self.status == Status::Lost && c.mine && c.mark != 1 {
+                    10
+                } else if self.status == Status::Lost && !c.mine && c.mark == 1 {
+                    11
+                } else if c.mark == 1 || self.status == Status::Won && c.mine {
+                    14
+                } else if c.mark == 2 {
+                    13
                 } else {
-                    Status::Lost
-                },
+                    15
+                }
+            })
+            .collect();
+        Snapshot {
+            width: self.width,
+            height: self.height,
+            cells,
+            bombs_left: if self.status == Status::Won {
+                0
+            } else {
+                self.mines - self.board.iter().filter(|c| c.mark == 1).count() as i32
+            },
+            visited: self.visited,
+            target: self.board.len() as i32 - self.mines,
+            seconds: self.seconds,
+            button: match self.status {
+                Status::Playing => 0,
+                Status::Lost => 2,
+                Status::Won => 3,
+            },
+            status: self.status,
+        }
+    }
+    fn open(&mut self, first: usize) {
+        let mut pending = vec![first];
+        while let Some(i) = pending.pop() {
+            if self.board[i].open || self.board[i].mark == 1 {
+                continue;
+            }
+            if self.board[i].mine {
+                self.status = Status::Lost;
+                self.exploded = Some(i);
+                break;
+            }
+            self.board[i].open = true;
+            self.board[i].mark = 0;
+            self.visited += 1;
+            if self.adjacent(i) == 0 {
+                pending.extend(self.neighbours(i));
             }
         }
     }
-    fn valid(&self, x: u16, y: u16) -> bool {
-        let s = self.snapshot();
-        x > 0 && y > 0 && x <= s.width && y <= s.height && s.status == Status::Playing
-    }
     pub fn reveal(&mut self, x: u16, y: u16, chord: bool) -> Snapshot {
-        if self.valid(x, y) {
-            unsafe {
-                fBlock = i32::from(chord);
-                TrackMouse(x.into(), y.into());
-                DoButton1Up();
-                if fStatus & 1 != 0 {
-                    TrackMouse(-2, -2);
-                } else {
-                    xCur = -2;
-                    yCur = -2;
+        let Some(i) = self.index(x, y) else {
+            return self.snapshot();
+        };
+        if self.status != Status::Playing || self.board[i].mark == 1 {
+            return self.snapshot();
+        }
+        if chord && self.board[i].open {
+            let neighbours = self.neighbours(i);
+            if neighbours
+                .iter()
+                .filter(|&&n| self.board[n].mark == 1)
+                .count()
+                == self.adjacent(i) as usize
+            {
+                for n in neighbours {
+                    self.open(n);
+                    if self.status != Status::Playing {
+                        break;
+                    }
                 }
-                fBlock = 0;
             }
+        } else if !self.board[i].open {
+            if self.visited == 0 {
+                if self.board[i].mine {
+                    let available: Vec<_> = self
+                        .board
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, c)| (!c.mine && j != i).then_some(j))
+                        .collect();
+                    let j = available[self.random(available.len())];
+                    self.board[i].mine = false;
+                    self.board[j].mine = true;
+                }
+                self.seconds = 1;
+            }
+            self.open(i);
+        }
+        if self.status == Status::Playing && self.visited == self.board.len() as i32 - self.mines {
+            self.status = Status::Won;
         }
         self.snapshot()
     }
     pub fn guess(&mut self, x: u16, y: u16) -> Snapshot {
-        if self.valid(x, y) {
-            unsafe {
-                MakeGuess(x.into(), y.into());
+        if let Some(i) = self.index(x, y) {
+            if self.status == Status::Playing && !self.board[i].open {
+                self.board[i].mark = match self.board[i].mark {
+                    0 => 1,
+                    1 if self.marks => 2,
+                    _ => 0,
+                };
             }
         }
         self.snapshot()
     }
     pub fn tick(&mut self) {
-        unsafe {
-            DoTimer();
+        if self.status == Status::Playing && self.visited > 0 {
+            self.seconds = (self.seconds + 1).min(999);
         }
+    }
+    fn bomb_positions(&self) -> Vec<(u16, u16)> {
+        self.board
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                c.mine.then_some((
+                    (i % self.width as usize + 1) as u16,
+                    (i / self.width as usize + 1) as u16,
+                ))
+            })
+            .collect()
     }
 }
 pub fn proof() -> Result<()> {
     let mut g = Game::new(1234, Level::Beginner);
-    let board = || unsafe {
-        let mut bombs = vec![];
-        for y in 1..=yBoxMac {
-            for x in 1..=xBoxMac {
-                if rgBlk[y as usize * 32 + x as usize] as u8 & 128 != 0 {
-                    bombs.push((x as u16, y as u16));
-                }
-            }
-        }
-        bombs
-    };
-    let b = board();
+    let b = g.bomb_positions();
     assert_eq!(b.len(), 10);
     assert_eq!(g.snapshot().visited, 0);
     assert_eq!(g.snapshot().target, 54);
@@ -270,16 +299,16 @@ pub fn proof() -> Result<()> {
     let s = g.reveal(x, y, false);
     assert_eq!(s.status, Status::Playing);
     assert!(s.visited > 0);
-    assert!(!board().contains(&(x, y)));
-    assert_eq!(board().len(), 10);
+    assert!(!g.bomb_positions().contains(&(x, y)));
+    assert_eq!(g.bomb_positions().len(), 10);
     g.tick();
     assert_eq!(g.snapshot().seconds, 2);
-    let after = board();
+    let after = g.bomb_positions();
     let hit = after[0];
     assert_eq!(g.reveal(hit.0, hit.1, false).status, Status::Lost);
     assert_eq!(g.snapshot().button, 2);
     g.reset(Level::Beginner);
-    let mines = board();
+    let mines = g.bomb_positions();
     for y in 1..=8 {
         for x in 1..=8 {
             if !mines.contains(&(x, y)) {
@@ -293,10 +322,10 @@ pub fn proof() -> Result<()> {
     assert_eq!(s.bombs_left, 0);
     assert_eq!(s.button, 3);
     g.reset(Level::Intermediate);
-    assert_eq!(board().len(), 40);
+    assert_eq!(g.bomb_positions().len(), 40);
     g.reset(Level::Expert);
-    assert_eq!(board().len(), 99);
-    println!("WINMINE_ORIGINAL_RULES_OK first_click_safe marks timer loss win intermediate expert");
+    assert_eq!(g.bomb_positions().len(), 99);
+    println!("WINMINE_RUST_RULES_OK first_click_safe marks timer loss win intermediate expert");
     Ok(())
 }
 struct Sprites {
@@ -526,7 +555,7 @@ pub fn run(root: &Path, smoke: bool) -> Result<()> {
             return Err("native Minesweeper draw failed".into());
         }
         println!(
-            "WINMINE_ORIGINAL_X11_OK original_sprites=true visited={} bomb_count={}",
+            "WINMINE_RUST_X11_OK original_sprites=true visited={} bomb_count={}",
             g.snapshot().visited,
             g.snapshot().bombs_left
         );

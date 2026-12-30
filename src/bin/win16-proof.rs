@@ -141,11 +141,9 @@ fn run() -> Result<(), String> {
     g.delete_dc(dc).unwrap();
     g.delete_object(old).unwrap();
     g.delete_object(brush).unwrap();
-    println!("ORIGINAL_USER_MNEMONIC_PASS 6 cases");
-    println!("ORIGINAL_USER_DIALOG_NAVIGATION_PASS 13 cases");
-    println!(
-        "ORIGINAL_GDI_GET_VECTOR_PEN_PASS original selected pen restored, brush color in raster"
-    );
+    println!("RUST_USER_MNEMONIC_PASS 6 cases");
+    println!("RUST_USER_DIALOG_NAVIGATION_PASS 13 cases");
+    println!("RUST_GDI_GET_VECTOR_PEN_PASS selected pen restored, brush color in raster");
     Ok(())
 }
 fn main() -> Result<(), String> {
@@ -197,6 +195,6 @@ fn resource_probe(args: &[String]) -> Result<(), String> {
     if mnemonics == 0 {
         return Err("expected resource mnemonics".into());
     }
-    println!("ORIGINAL_USER_RESOURCE_DIALOG_PASS controls={} mnemonic_matches={} initial_tab_id={} next_tab_id={}",h.controls.len(),mnemonics,initial_tab_id,h.user.window(next).unwrap().control_id);
+    println!("RUST_USER_RESOURCE_DIALOG_PASS controls={} mnemonic_matches={} initial_tab_id={} next_tab_id={}",h.controls.len(),mnemonics,initial_tab_id,h.user.window(next).unwrap().control_id);
     Ok(())
 }

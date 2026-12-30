@@ -1,13 +1,5 @@
-//! Native host adapter for the original locally compiled Program Manager group routines.
-#![allow(non_snake_case, non_upper_case_globals)]
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    ffi::{c_char, CStr, CString},
-    path::Path,
-    ptr,
-    sync::Mutex,
-};
+//! Native Rust model for Program Manager groups, icon geometry and stacking.
+use std::{collections::BTreeMap, path::Path};
 
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,36 +46,6 @@ impl Rect {
         (!r.empty()).then_some(r)
     }
 }
-#[repr(C)]
-struct Node {
-    next: *mut Node,
-    index: i32,
-    icon: Rect,
-    title: Rect,
-}
-#[repr(C)]
-struct Group {
-    hwnd: u32,
-    first: *mut Node,
-}
-#[repr(C)]
-struct Placement {
-    length: u32,
-    normal: Rect,
-}
-extern "C" {
-    fn MakeFirstItemLast(g: *mut Group) -> *mut Node;
-    fn ItemHitTest(g: *mut Group, p: Point) -> *mut Node;
-    fn BringItemToTop(g: *mut Group, n: *mut Node, update: i32);
-    fn ComputeIconPosition(
-        g: *mut Group,
-        p: Point,
-        icon: *mut Rect,
-        title: *mut Rect,
-        text: *const c_char,
-    );
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
     pub width: i32,
@@ -131,198 +93,6 @@ impl Metrics {
     }
 }
 
-struct Host {
-    metrics: Metrics,
-    regions: BTreeMap<u32, Vec<Rect>>,
-    next: u32,
-    changes: Vec<Rect>,
-}
-thread_local! {static HOST:RefCell<Option<Host>>=const {RefCell::new(None)};}
-static SERIAL: Mutex<()> = Mutex::new(());
-fn host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
-    HOST.with(|h| f(h.borrow_mut().as_mut().expect("active group operation")))
-}
-fn with_host<R>(m: Metrics, f: impl FnOnce() -> R) -> (R, Vec<Rect>) {
-    let _lock = SERIAL.lock().unwrap();
-    // Native C globals are serialized with the current host metric block.
-    unsafe {
-        cxIconSpace = m.icon_w;
-        cyIconSpace = m.icon_h;
-        cxArrange = m.cell_w;
-        cyArrange = m.cell_h;
-        cxOffset = m.padding;
-        dyBorder = m.border;
-        bIconTitleWrap = i32::from(m.wrap);
-        hFontTitle = 1;
-    }
-    HOST.with(|h| {
-        *h.borrow_mut() = Some(Host {
-            metrics: m,
-            regions: BTreeMap::new(),
-            next: 1,
-            changes: vec![],
-        })
-    });
-    let r = f();
-    let h = HOST.with(|h| h.borrow_mut().take().unwrap());
-    (r, h.changes)
-}
-#[no_mangle]
-static mut cxIconSpace: i32 = 32;
-#[no_mangle]
-static mut cyIconSpace: i32 = 32;
-#[no_mangle]
-static mut cxArrange: i32 = 100;
-#[no_mangle]
-static mut cyArrange: i32 = 80;
-#[no_mangle]
-static mut cxOffset: i32 = 4;
-#[no_mangle]
-static mut dyBorder: i32 = 1;
-#[no_mangle]
-static mut bIconTitleWrap: i32 = 1;
-#[no_mangle]
-static mut hFontTitle: u32 = 1;
-
-// C entry points are private to the locally linked object; their raw pointer
-// contracts are satisfied only by the owned native group and C stack.
-#[no_mangle]
-unsafe extern "C" fn PtInRect(a: *const Rect, p: Point) -> i32 {
-    i32::from((*a).contains(p))
-}
-#[no_mangle]
-unsafe extern "C" fn IntersectRect(out: *mut Rect, a: *const Rect, b: *const Rect) -> i32 {
-    let intersection = (*a).intersection(*b);
-    out.write(intersection.unwrap_or_default());
-    i32::from(intersection.is_some())
-}
-#[no_mangle]
-unsafe extern "C" fn OffsetRect(a: *mut Rect, x: i32, y: i32) -> i32 {
-    (*a).left += x;
-    (*a).right += x;
-    (*a).top += y;
-    (*a).bottom += y;
-    1
-}
-#[no_mangle]
-unsafe extern "C" fn SetRect(a: *mut Rect, l: i32, t: i32, r: i32, b: i32) -> i32 {
-    a.write(Rect::new(l, t, r, b));
-    1
-}
-#[no_mangle]
-unsafe extern "C" fn IsRectEmpty(a: *const Rect) -> i32 {
-    i32::from((*a).empty())
-}
-#[no_mangle]
-extern "C" fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> u32 {
-    host(|h| {
-        let id = h.next;
-        h.next += 1;
-        let r = Rect::new(l, t, r, b);
-        h.regions
-            .insert(id, if r.empty() { vec![] } else { vec![r] });
-        id
-    })
-}
-#[no_mangle]
-extern "C" fn SetRectRgn(id: u32, l: i32, t: i32, r: i32, b: i32) -> i32 {
-    host(|h| {
-        if let Some(v) = h.regions.get_mut(&id) {
-            v.clear();
-            let r = Rect::new(l, t, r, b);
-            if !r.empty() {
-                v.push(r)
-            };
-            1
-        } else {
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn CombineRgn(out: u32, a: u32, b: u32, mode: i32) -> i32 {
-    host(|h| {
-        if mode != 2 {
-            return 0;
-        }
-        let Some(mut v) = h.regions.get(&a).cloned() else {
-            return 0;
-        };
-        let Some(w) = h.regions.get(&b) else {
-            return 0;
-        };
-        v.extend_from_slice(w);
-        let kind = match v.len() {
-            0 => 1,
-            1 => 2,
-            _ => 3,
-        };
-        h.regions.insert(out, v);
-        kind
-    })
-}
-#[no_mangle]
-extern "C" fn DeleteObject(r: u32) -> i32 {
-    host(|h| i32::from(h.regions.remove(&r).is_some()))
-}
-#[no_mangle]
-extern "C" fn InvalidateRgn(_: u32, r: u32, _erase: i32) -> i32 {
-    host(|h| {
-        if let Some(v) = h.regions.get(&r) {
-            h.changes.extend_from_slice(v);
-            1
-        } else {
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn InvalidateRect(_: u32, r: *const Rect, _erase: i32) -> i32 {
-    host(|h| h.changes.push(*r));
-    1
-}
-// The current native viewport is a normal, unscrolled child window.
-#[no_mangle]
-extern "C" fn GetWindowLong(_: u32, _: i32) -> u32 {
-    0
-}
-#[no_mangle]
-unsafe extern "C" fn GetWindowPlacement(_: u32, p: *mut Placement) -> i32 {
-    (*p).normal = host(|h| Rect::new(0, 0, h.metrics.width, h.metrics.height));
-    1
-}
-#[no_mangle]
-unsafe extern "C" fn GetClientRect(_: u32, r: *mut Rect) -> i32 {
-    r.write(host(|h| Rect::new(0, 0, h.metrics.width, h.metrics.height)));
-    1
-}
-#[no_mangle]
-extern "C" fn GetScrollPos(_: u32, _: i32) -> i32 {
-    0
-}
-#[no_mangle]
-unsafe extern "C" fn GetScrollRange(_: u32, _: i32, lo: *mut i32, hi: *mut i32) -> i32 {
-    lo.write(0);
-    hi.write(0);
-    1
-}
-#[no_mangle]
-unsafe extern "C" fn lstrlen(s: *const c_char) -> i32 {
-    CStr::from_ptr(s).to_bytes().len() as i32
-}
-#[no_mangle]
-extern "C" fn GetDC(_: u32) -> u32 {
-    1
-}
-#[no_mangle]
-extern "C" fn SelectObject(_: u32, _: u32) -> u32 {
-    1
-}
-#[no_mangle]
-extern "C" fn ReleaseDC(_: u32, _: u32) -> i32 {
-    1
-}
-
 pub fn title_lines(text: &str, max_chars: usize, wrap: bool) -> Vec<String> {
     if !wrap {
         return vec![text.to_string()];
@@ -343,34 +113,6 @@ pub fn title_lines(text: &str, max_chars: usize, wrap: bool) -> Vec<String> {
     }
     lines
 }
-// The original routine asks GDI to calculate the title rectangle. The Rust
-// host supplies measured fixed-width font metrics; no original GDI engine is
-// linked yet.
-#[no_mangle]
-unsafe extern "C" fn DrawText(
-    _: u32,
-    text: *const c_char,
-    n: i32,
-    r: *mut Rect,
-    flags: u32,
-) -> i32 {
-    let raw = if n < 0 {
-        CStr::from_ptr(text).to_bytes()
-    } else {
-        std::slice::from_raw_parts(text.cast::<u8>(), n as usize)
-    };
-    let title = String::from_utf8_lossy(raw);
-    host(|h| {
-        let m = h.metrics;
-        let cols = (((*r).right - (*r).left) / m.glyph_w).max(1) as usize;
-        let lines = title_lines(&title, cols, flags & 0x20 == 0);
-        let width = lines.iter().map(|s| s.chars().count()).max().unwrap_or(0) as i32 * m.glyph_w;
-        (*r).right = (*r).left + width;
-        (*r).bottom = (*r).top + lines.len() as i32 * m.line_h;
-        lines.len() as i32 * m.line_h
-    })
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemInfo {
     pub id: u16,
@@ -474,14 +216,9 @@ pub fn read_group(path: impl AsRef<Path>) -> Result<GroupFile, Box<dyn std::erro
     Ok(parse_group(&bytes)?)
 }
 
-struct Owned {
-    node: Box<Node>,
-    name: String,
-    command: String,
-}
+/// Ordered native model; position zero is always the frontmost icon.
 pub struct GroupLayout {
-    group: Group,
-    items: Vec<Owned>,
+    items: Vec<ItemInfo>,
     metrics: Metrics,
     invalidated: Vec<Rect>,
 }
@@ -491,10 +228,6 @@ impl GroupLayout {
             return Err("unsupported geometry");
         }
         Ok(Self {
-            group: Group {
-                hwnd: 1,
-                first: ptr::null_mut(),
-            },
             items: vec![],
             metrics,
             invalidated: vec![],
@@ -507,6 +240,25 @@ impl GroupLayout {
         }
         Ok(group)
     }
+    fn rectangles(&self, name: &str, point: Point) -> (Rect, Rect) {
+        let m = self.metrics;
+        let icon = Rect::new(point.x, point.y, point.x + m.icon_w, point.y + m.icon_h);
+        let cols = ((m.cell_w - 2 * m.padding) / m.glyph_w).max(1) as usize;
+        let lines = title_lines(name, cols, m.wrap);
+        let text_width =
+            lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i32 * m.glyph_w;
+        let title_width = text_width + 2 * m.border;
+        let center = point.x + m.icon_w / 2;
+        let title_top = icon.bottom + m.border;
+        let left = center - title_width / 2;
+        let title = Rect::new(
+            left,
+            title_top,
+            left + title_width,
+            title_top + lines.len() as i32 * m.line_h + 2 * m.border,
+        );
+        (icon, title)
+    }
     pub fn add(
         &mut self,
         id: u16,
@@ -514,92 +266,92 @@ impl GroupLayout {
         command: &str,
         point: Point,
     ) -> Result<(), &'static str> {
-        if self.items.len() >= 512 || self.items.iter().any(|i| i.node.index == id as i32) {
+        if self.items.len() >= 512 || self.items.iter().any(|i| i.id == id) {
             return Err("duplicate or too many items");
         }
         if name.is_empty()
             || name.len() > 255
+            || name.contains('\0')
             || !(-4096..=4096).contains(&point.x)
             || !(-4096..=4096).contains(&point.y)
         {
             return Err("invalid item title or coordinate");
         }
-        let c = CString::new(name).map_err(|_| "NUL in title")?;
-        let mut item = Owned {
-            node: Box::new(Node {
-                next: ptr::null_mut(),
-                index: id as i32,
-                icon: Rect::default(),
-                title: Rect::default(),
-            }),
+        // Resource groups use x=-1 for automatic placement. Try cells in
+        // reading order, avoiding occupied icons and their title rectangles.
+        let (icon, title_rect) = if point.x == -1 {
+            let m = self.metrics;
+            let columns = ((m.width - m.padding) / m.cell_w).max(1) as usize;
+            (0..(self.items.len() + 1).saturating_mul(columns).max(1))
+                .find_map(|i| {
+                    let p = Point {
+                        x: m.padding + (m.cell_w - m.icon_w) / 2 + (i % columns) as i32 * m.cell_w,
+                        y: (i / columns) as i32 * m.cell_h,
+                    };
+                    let (icon, title) = self.rectangles(name, p);
+                    (!self.items.iter().any(|it| {
+                        [it.icon, it.title_rect].into_iter().any(|old| {
+                            old.intersection(icon).is_some() || old.intersection(title).is_some()
+                        })
+                    }))
+                    .then_some((icon, title))
+                })
+                .ok_or("no free icon cell")?
+        } else {
+            self.rectangles(name, point)
+        };
+        self.items.push(ItemInfo {
+            id,
+            icon,
+            title_rect,
             name: name.into(),
             command: command.into(),
-        };
-        let raw: *mut Node = &mut *item.node;
-        if self.group.first.is_null() {
-            self.group.first = raw;
-        } else {
-            let mut tail = self.group.first;
-            unsafe {
-                while !(*tail).next.is_null() {
-                    tail = (*tail).next;
-                }
-                (*tail).next = raw;
-            }
-        }
-        self.items.push(item);
-        let g = &mut self.group;
-        let (_, damage) = with_host(self.metrics, || unsafe {
-            ComputeIconPosition(g, point, &mut (*raw).icon, &mut (*raw).title, c.as_ptr())
         });
-        self.invalidated = damage;
+        self.invalidated = vec![icon, title_rect];
         Ok(())
     }
     pub fn hit(&mut self, p: Point) -> Option<u16> {
-        let g = &mut self.group;
-        let (raw, _) = with_host(self.metrics, || unsafe { ItemHitTest(g, p) });
         self.items
             .iter()
-            .find(|i| ptr::eq(&*i.node, raw))
-            .map(|i| i.node.index as u16)
+            .find(|i| i.icon.contains(p) || i.title_rect.contains(p))
+            .map(|i| i.id)
     }
     pub fn select(&mut self, id: u16) -> Result<(), &'static str> {
-        let raw = &mut *self
+        let at = self
             .items
-            .iter_mut()
-            .find(|i| i.node.index == id as i32)
-            .ok_or("unknown item")?
-            .node as *mut Node;
-        let g = &mut self.group;
-        let (_, damage) = with_host(self.metrics, || unsafe { BringItemToTop(g, raw, 1) });
-        self.invalidated = damage;
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or("unknown item")?;
+        self.invalidated.clear();
+        if at != 0 {
+            let selected = self.items.remove(at);
+            self.invalidated.extend([
+                selected.icon,
+                selected.title_rect,
+                self.items[0].icon,
+                self.items[0].title_rect,
+            ]);
+            self.items.insert(0, selected);
+        }
         Ok(())
     }
     pub fn rotate_selection(&mut self) -> Option<u16> {
-        let g = &mut self.group;
-        let (raw, _) = with_host(self.metrics, || unsafe { MakeFirstItemLast(g) });
-        self.items
-            .iter()
-            .find(|i| ptr::eq(&*i.node, raw))
-            .map(|i| i.node.index as u16)
+        if self.items.len() < 2 {
+            return None;
+        }
+        let old = self.items.remove(0);
+        let id = old.id;
+        self.invalidated = vec![
+            old.icon,
+            old.title_rect,
+            self.items[0].icon,
+            self.items[0].title_rect,
+        ];
+        self.items.push(old);
+        Some(id)
     }
     pub fn positions(&self) -> Vec<ItemInfo> {
-        let mut out = vec![];
-        let mut p = self.group.first;
-        while !p.is_null() && out.len() < self.items.len() {
-            let Some(i) = self.items.iter().find(|i| ptr::eq(&*i.node, p)) else {
-                break;
-            };
-            out.push(ItemInfo {
-                id: i.node.index as u16,
-                icon: i.node.icon,
-                title_rect: i.node.title,
-                name: i.name.clone(),
-                command: i.command.clone(),
-            });
-            p = i.node.next;
-        }
-        out
+        self.items.clone()
     }
     pub fn damage(&self) -> &[Rect] {
         &self.invalidated

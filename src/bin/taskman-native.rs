@@ -83,7 +83,7 @@ fn proof(ids: Ids, case: &str) -> Result<(), Box<dyn Error>> {
     if actions != want || result != Some(done) {
         return Err(format!("case {case} mismatch: {actions:?} {result:?}").into());
     }
-    println!("TASKMAN_ORIGINAL_HANDLER_PASS {case}: {actions:?}");
+    println!("TASKMAN_RUST_HANDLER_PASS {case}: {actions:?}");
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {

@@ -1,12 +1,7 @@
 //! SysEdit local scratch-document host. No host system file reads/writes.
 #[path = "packager_ui.rs"]
 mod ui;
-use std::{
-    cell::RefCell,
-    cmp::Ordering,
-    ffi::{c_char, CStr},
-    path::Path,
-};
+use std::path::Path;
 use ui::{bounds, control_id, draw_dialog, validate_dialog, Edit, Window, R};
 use win31_linux::{
     abi::Defines,
@@ -24,35 +19,11 @@ use x11rb::{
 
 const CAP: usize = 16_384;
 const PAD: usize = 162;
-const FRAME: u16 = 2;
-const EDIT: u16 = 1;
-const DIALOG: u16 = 3;
-const BUFFER: u16 = 4;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static hwndActiveEdit: u16 = EDIT;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static hwndFrame: u16 = FRAME;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut fCase: i16 = 0;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut fReverse: i16 = 0;
-#[allow(non_upper_case_globals)]
-#[no_mangle]
-pub static mut szSearch: [u8; 160] = [0; 160];
-extern "C" {
-    fn Search(s: *mut u8);
-    fn FindDlgProc(h: u16, msg: u16, wp: u16, lp: i32) -> i16;
-}
 #[derive(Clone, Copy)]
 struct Ids {
     case: u16,
     search: u16,
     prev: u16,
-    error: u16,
 }
 impl Ids {
     fn load(src: &Path) -> R<Self> {
@@ -62,7 +33,6 @@ impl Ids {
             case: get("IDD_CASE")?,
             search: get("IDD_SEARCH")?,
             prev: get("IDD_PREV")?,
-            error: get("IDS_CANTFIND")?,
         })
     }
 }
@@ -77,7 +47,8 @@ struct Host {
     done: bool,
     alerts: u32,
     focus: bool,
-    invalid: bool,
+    query: Vec<u8>,
+    match_case: bool,
 }
 impl Host {
     fn new(ids: Ids, seed: &str) -> R<Self> {
@@ -103,7 +74,8 @@ impl Host {
             done: false,
             alerts: 0,
             focus: false,
-            invalid: false,
+            query: vec![],
+            match_case: false,
         })
     }
     fn line_starts(&self) -> Vec<usize> {
@@ -151,307 +123,89 @@ impl Host {
         }
     }
 }
-std::thread_local! {static HOST:RefCell<Option<Host>>=const{RefCell::new(None)};}
-fn host<T>(default: T, f: impl FnOnce(&mut Host) -> T) -> T {
-    HOST.with(|v| match v.borrow_mut().as_mut() {
-        Some(h) => f(h),
-        None => default,
-    })
-}
-#[no_mangle]
-extern "C" fn SendMessage(hwnd: u16, msg: u16, wp: u16, lp: i32) -> i32 {
-    host(0, |h| {
-        if hwnd != EDIT {
-            h.invalid = true;
-            return 0;
-        }
-        match msg {
-            0xb0 => ((h.sel.1 as u32) << 16 | h.sel.0 as u32) as i32,
-            0xbd => BUFFER as i32,
-            0xc9 => h.line_at(wp as usize) as i32,
-            0xbb => match h.line_starts().get(wp as usize) {
-                Some(v) => *v as i32,
-                None => {
-                    h.invalid = true;
-                    -1
-                }
-            },
-            0xb1 => {
-                let s = lp as u32 as u16 as usize;
-                let e = ((lp as u32) >> 16) as usize;
-                if s <= e && e <= h.len {
-                    h.sel = (s, e);
-                    1
-                } else {
-                    h.invalid = true;
-                    0
-                }
-            }
-            _ => {
-                h.invalid = true;
-                0
-            }
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn LocalLock(h: u16) -> *mut u8 {
-    host(std::ptr::null_mut(), |s| {
-        if h == BUFFER {
-            s.buf.as_mut_ptr()
-        } else {
-            s.invalid = true;
-            std::ptr::null_mut()
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn LocalUnlock(h: u16) -> i32 {
-    host(0, |s| {
-        if h != BUFFER {
-            s.invalid = true;
-        }
-        0
-    })
-}
-#[no_mangle]
-extern "C" fn MPError(hwnd: u16, style: u16, id: u16, _: *const c_char) {
-    host((), |s| {
-        if hwnd == FRAME && style == 0x30 && id == s.ids.error {
-            s.alerts += 1;
-        } else {
-            s.invalid = true;
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn PostMessage(hwnd: u16, msg: u16, wp: u16, lp: i32) -> i32 {
-    host(0, |s| {
-        if hwnd == FRAME && msg == 7 && wp == 0 && lp == 0 {
-            s.focus = true;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn CheckDlgButton(hwnd: u16, id: u16, value: u16) -> i32 {
-    host(0, |s| {
-        if hwnd == DIALOG && id == s.ids.case {
-            s.edit.checked = value != 0;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn SetDlgItemText(hwnd: u16, id: u16, p: *const c_char) -> i32 {
-    host(0, |s| {
-        if hwnd == DIALOG
-            && id == s.ids.search
-            && p.cast::<u8>() == std::ptr::addr_of!(szSearch).cast()
-        {
-            s.edit.text = CStr::from_ptr(p).to_string_lossy().into_owned();
-            s.edit.selected_all = true;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn GetDlgItem(hwnd: u16, id: u16) -> u16 {
-    host(0, |s| {
-        if hwnd == DIALOG && (id == 1 || id == s.ids.prev) {
-            id
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn EnableWindow(id: u16, enable: i16) -> i32 {
-    host(0, |s| {
-        if id == 1 {
-            s.next_enabled = enable != 0;
-            1
-        } else if id == s.ids.prev {
-            s.prev_enabled = enable != 0;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn SendDlgItemMessage(hwnd: u16, id: u16, msg: u16, wp: u16, lp: i32) -> i32 {
-    host(0, |s| {
-        if hwnd == DIALOG && id == s.ids.search && msg == 0xe && wp == 0 && lp == 0 {
-            s.edit.text.len() as i32
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-extern "C" fn IsDlgButtonChecked(hwnd: u16, id: u16) -> u16 {
-    host(0, |s| {
-        if hwnd == DIALOG && id == s.ids.case {
-            u16::from(s.edit.checked)
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn GetDlgItemText(hwnd: u16, id: u16, p: *mut u8, max: i32) -> u16 {
-    host(0, |s| {
-        if hwnd != DIALOG
-            || id != s.ids.search
-            || p != std::ptr::addr_of_mut!(szSearch).cast()
-            || !(1..=160).contains(&max)
-        {
-            s.invalid = true;
-            return 0;
-        }
-        let n = s.edit.text.len().min(max as usize - 1);
-        std::ptr::write_bytes(p, 0, 160);
-        std::ptr::copy_nonoverlapping(s.edit.text.as_ptr(), p, n);
-        n as u16
-    })
-}
-#[no_mangle]
-extern "C" fn EndDialog(hwnd: u16, result: i32) -> i16 {
-    host(0, |s| {
-        if hwnd == DIALOG && result == 0 {
-            s.done = true;
-            1
-        } else {
-            s.invalid = true;
-            0
-        }
-    })
-}
-#[no_mangle]
-unsafe extern "C" fn lstrlen(p: *const c_char) -> i32 {
-    CStr::from_ptr(p).to_bytes().len() as i32
-}
-fn order(o: Ordering) -> i32 {
-    match o {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
-    }
-}
-#[no_mangle]
-unsafe extern "C" fn lstrcmp(a: *const c_char, b: *const c_char) -> i32 {
-    order(
-        CStr::from_ptr(a)
-            .to_bytes()
-            .cmp(CStr::from_ptr(b).to_bytes()),
-    )
-}
-#[no_mangle]
-unsafe extern "C" fn lstrcmpi(a: *const c_char, b: *const c_char) -> i32 {
-    order(
-        CStr::from_ptr(a)
-            .to_bytes()
-            .iter()
-            .map(u8::to_ascii_uppercase)
-            .cmp(
-                CStr::from_ptr(b)
-                    .to_bytes()
-                    .iter()
-                    .map(u8::to_ascii_uppercase),
-            ),
-    )
-}
-// Host replacement for original segmented x86 assembly ReverseScan. C shared
-// search routines above are independently compiled and use flat bounded memory.
-#[no_mangle]
-unsafe extern "C" fn ReverseScan(last: *mut u8, count: u16, needle: u8) -> *mut u8 {
-    host(std::ptr::null_mut(), |s| {
-        let start = s.buf.as_ptr() as usize;
-        let end = start + s.len;
-        let p = last as usize;
-        if count == 0 {
-            return std::ptr::null_mut();
-        }
-        if p < start || p >= end || count as usize > p - start + 1 {
-            s.invalid = true;
-            return std::ptr::null_mut();
-        }
-        for i in 0..count as usize {
-            if *last.sub(i) == needle {
-                return last.sub(i);
-            }
-        }
-        std::ptr::null_mut()
-    })
-}
-struct Session(Option<Host>);
+struct Session(Host);
 impl Session {
     fn new(ids: Ids, seed: &str) -> R<Self> {
-        unsafe {
-            fCase = 0;
-            fReverse = 0;
-            std::ptr::write_bytes(std::ptr::addr_of_mut!(szSearch).cast::<u8>(), 0, 160);
-        }
-        Ok(Self(Some(Host::new(ids, seed)?)))
+        Ok(Self(Host::new(ids, seed)?))
     }
     fn state(&self) -> &Host {
-        self.0.as_ref().unwrap()
+        &self.0
     }
     fn state_mut(&mut self) -> &mut Host {
-        self.0.as_mut().unwrap()
-    }
-    fn invoke(&mut self, call: impl FnOnce()) -> R<()> {
-        HOST.with(|b| {
-            if b.borrow().is_some() {
-                return Err("SysEdit host reentrant call".into());
-            }
-            *b.borrow_mut() = self.0.take();
-            call();
-            self.0 = b.borrow_mut().take();
-            if self.state().invalid {
-                return Err("unexpected SysEdit callback".into());
-            }
-            if self.state().buf[self.state().len..].iter().any(|&x| x != 0) {
-                return Err("scratch padding corrupted".into());
-            }
-            Ok(())
-        })
+        &mut self.0
     }
     fn dlg(&mut self, msg: u16, wp: u16, lp: i32) -> R<()> {
-        self.invoke(|| unsafe {
-            FindDlgProc(DIALOG, msg, wp, lp);
-        })
+        if msg != 0x111 {
+            return Err("unsupported Find event".into());
+        }
+        let h = self.state_mut();
+        if wp == 2 {
+            h.done = true;
+            return Ok(());
+        }
+        if wp == h.ids.case {
+            h.edit.checked = !h.edit.checked;
+            return Ok(());
+        }
+        if wp == h.ids.search && lp == 0x3000000 {
+            return self.change();
+        }
+        if wp == 1 || wp == h.ids.prev {
+            let reverse = wp == h.ids.prev;
+            if h.edit.text.is_empty() {
+                return Ok(());
+            }
+            h.query = h.edit.text.as_bytes().to_vec();
+            h.match_case = h.edit.checked;
+            h.done = true;
+            return self.repeat(reverse);
+        }
+        Ok(())
     }
     fn init_dialog(&mut self) -> R<()> {
         let h = self.state_mut();
         h.done = false;
-        h.next_enabled = true;
-        h.prev_enabled = true;
-        self.dlg(0x110, 0, 0)
+        h.edit.text = String::from_utf8_lossy(&h.query).into_owned();
+        h.edit.checked = h.match_case;
+        h.edit.selected_all = true;
+        self.change()
     }
     fn change(&mut self) -> R<()> {
-        let id = self.state().ids.search;
-        self.dlg(0x111, id, 0x3000000)
+        let h = self.state_mut();
+        let enabled = !h.edit.text.is_empty();
+        h.next_enabled = enabled;
+        h.prev_enabled = enabled;
+        Ok(())
     }
     fn repeat(&mut self, reverse: bool) -> R<()> {
-        self.invoke(|| unsafe {
-            fReverse = i16::from(reverse);
-            Search(std::ptr::addr_of_mut!(szSearch).cast());
-        })
+        let h = self.state_mut();
+        let key = &h.query;
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut candidates = h.buf[..h.len]
+            .windows(key.len())
+            .enumerate()
+            .filter(|(i, w)| {
+                (if reverse { *i < h.sel.0 } else { *i >= h.sel.1 })
+                    && if h.match_case {
+                        *w == key
+                    } else {
+                        w.eq_ignore_ascii_case(key)
+                    }
+            });
+        let hit = if reverse {
+            candidates.next_back()
+        } else {
+            candidates.next()
+        };
+        if let Some((i, _)) = hit {
+            h.sel = (i, i + key.len());
+        } else {
+            h.alerts += 1;
+        }
+        h.focus = true;
+        Ok(())
     }
     fn report(&self) {
         let h = self.state();
@@ -501,7 +255,7 @@ fn proof(ids: Ids) -> R<()> {
     s.state_mut().edit.text = "discard".into();
     s.change()?;
     s.dlg(0x111, 2, 0)?;
-    if unsafe { CStr::from_ptr(std::ptr::addr_of!(szSearch).cast()) }.to_bytes() != b"beta" {
+    if s.state().query != b"beta" {
         return Err("original cancel changed search query".into());
     }
     println!(

@@ -1,9 +1,6 @@
-//! Local original Clock rendering adapter. Original drawing routines are linked
-//! separately; no original resource bytes are compiled into this Rust crate.
-#![allow(non_snake_case, non_upper_case_globals)]
+//! Native Rust analog clock. Geometry and title remain resource-driven.
 use std::error::Error;
 use std::path::Path;
-use std::sync::Mutex;
 use x11rb::COPY_DEPTH_FROM_PARENT;
 use x11rb::{
     connection::Connection,
@@ -26,10 +23,6 @@ pub struct Rect {
     right: i32,
     bottom: i32,
 }
-#[repr(C)]
-pub struct ClockDisplay {
-    iconic: i32,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     Black,
@@ -46,190 +39,6 @@ pub enum Draw {
     Line(Point, Point, Ink, bool),
 }
 
-#[no_mangle]
-pub static mut ClockDisp: ClockDisplay = ClockDisplay { iconic: 0 };
-#[no_mangle]
-pub static mut HorzRes: i32 = 800;
-#[no_mangle]
-pub static mut aspectN: i32 = 1;
-#[no_mangle]
-pub static mut aspectD: i32 = 1;
-#[no_mangle]
-pub static mut clockRadius: i32 = 0;
-#[no_mangle]
-pub static mut clockRect: Rect = Rect {
-    left: 0,
-    top: 0,
-    right: 0,
-    bottom: 0,
-};
-#[no_mangle]
-pub static mut clockCenter: Point = Point { x: 0, y: 0 };
-#[no_mangle]
-pub static mut lpcirTab: *const Point = std::ptr::null();
-#[no_mangle]
-pub static mut hbrForeground: i32 = 101;
-#[no_mangle]
-pub static mut hbrColorWindow: i32 = 102;
-#[no_mangle]
-pub static mut hbrBlobColor: i32 = 103;
-#[no_mangle]
-pub static mut hpenBlobHlt: i32 = 104;
-const BLACK_PEN: i32 = 7;
-const WHITE_BRUSH: i32 = 0;
-const BG_PEN: i32 = 105;
-const R2_NOT: i32 = 6;
-const R2_COPYPEN: i32 = 13;
-
-struct State {
-    pen: Ink,
-    brush: Ink,
-    pt: Point,
-    invert: bool,
-    ops: Vec<Draw>,
-}
-impl State {
-    fn new() -> Self {
-        Self {
-            pen: Ink::Black,
-            brush: Ink::White,
-            pt: Point::default(),
-            invert: false,
-            ops: vec![],
-        }
-    }
-}
-static HOST: Mutex<Option<State>> = Mutex::new(None);
-static SERIAL: Mutex<()> = Mutex::new(());
-fn host<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    f(HOST.lock().unwrap().as_mut().expect("active Clock render"))
-}
-fn color(handle: i32) -> Ink {
-    match handle {
-        0 => Ink::White,
-        101 => Ink::Shadow,
-        102 | 105 => Ink::Face,
-        103 => Ink::Blob,
-        104 => Ink::Highlight,
-        _ => Ink::Black,
-    }
-}
-#[no_mangle]
-pub extern "C" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
-    if c == 0 {
-        return -1;
-    }
-    let p = i64::from(a) * i64::from(b);
-    let c = i64::from(c);
-    let sign = if (p < 0) ^ (c < 0) { -1 } else { 1 };
-    let q = sign * ((p.abs() + c.abs() / 2) / c.abs());
-    i32::try_from(q).unwrap_or(-1)
-}
-#[no_mangle]
-pub unsafe extern "C" fn InflateRect(r: *mut Rect, x: i32, y: i32) -> i32 {
-    if let Some(r) = r.as_mut() {
-        r.left -= x;
-        r.right += x;
-        r.top -= y;
-        r.bottom += y;
-        1
-    } else {
-        0
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn OffsetRect(r: *mut Rect, x: i32, y: i32) -> i32 {
-    if let Some(r) = r.as_mut() {
-        r.left += x;
-        r.right += x;
-        r.top += y;
-        r.bottom += y;
-        1
-    } else {
-        0
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn FillRect(_: i32, r: *const Rect, brush: i32) -> i32 {
-    if let Some(r) = r.as_ref() {
-        host(|s| s.ops.push(Draw::Fill(*r, color(brush))));
-        1
-    } else {
-        0
-    }
-}
-#[no_mangle]
-pub extern "C" fn GetStockObject(id: i32) -> i32 {
-    id
-}
-#[no_mangle]
-pub extern "C" fn SelectObject(_: i32, id: i32) -> i32 {
-    host(|s| {
-        if matches!(id, BLACK_PEN | 104 | BG_PEN) {
-            s.pen = color(id);
-            BLACK_PEN
-        } else {
-            s.brush = color(id);
-            WHITE_BRUSH
-        }
-    })
-}
-#[no_mangle]
-pub extern "C" fn Rectangle(_: i32, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
-    host(|s| {
-        let r = Rect {
-            left,
-            top,
-            right,
-            bottom,
-        };
-        s.ops.push(Draw::Fill(r, s.brush));
-        s.ops.push(Draw::Outline(r, s.pen));
-    });
-    1
-}
-#[no_mangle]
-pub extern "C" fn MoveTo(_: i32, x: i32, y: i32) -> i32 {
-    host(|s| s.pt = Point { x, y });
-    1
-}
-#[no_mangle]
-pub extern "C" fn LineTo(_: i32, x: i32, y: i32) -> i32 {
-    host(|s| {
-        let p = Point { x, y };
-        s.ops.push(Draw::Line(s.pt, p, s.pen, s.invert));
-        s.pt = p;
-    });
-    1
-}
-#[no_mangle]
-pub extern "C" fn SetROP2(_: i32, rop: i32) -> i32 {
-    host(|s| {
-        let old = if s.invert { R2_NOT } else { R2_COPYPEN };
-        s.invert = rop == R2_NOT;
-        old
-    })
-}
-#[no_mangle]
-pub extern "C" fn PatBlt(_: i32, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32 {
-    host(|s| {
-        s.ops.push(Draw::Fill(
-            Rect {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            },
-            if rop == 0x42 { Ink::Black } else { Ink::White },
-        ))
-    });
-    1
-}
-extern "C" {
-    fn DrawFace(hdc: i32);
-    fn DrawFatHand(hdc: i32, pos: i32, pen: i32, hour: i32);
-    fn DrawHand(hdc: i32, pos: i32, pen: i32, scale: i32, rop: i32);
-}
 pub fn read_table(path: &Path) -> Result<Vec<Point>> {
     let data = std::fs::read_to_string(path)?;
     if data.len() > 64 * 1024 {
@@ -274,35 +83,95 @@ pub fn render(
     {
         return Err("invalid Clock render bounds".into());
     }
-    let _serial = SERIAL.lock().unwrap();
-    *HOST.lock().unwrap() = Some(State::new());
     let side = i32::from(w.min(h)) - 4;
-    let x = (i32::from(w) - side) / 2;
-    let y = (i32::from(h) - side) / 2;
-    unsafe {
-        ClockDisp.iconic = 0;
-        HorzRes = i32::from(screen_w);
-        aspectN = 1;
-        aspectD = 1;
-        clockRect = Rect {
-            left: x,
-            top: y,
-            right: x + side,
-            bottom: y + side,
-        };
-        lpcirTab = table.as_ptr();
-        DrawFace(1);
-        DrawFatHand(
-            1,
-            i32::from(hour % 12) * 5 + i32::from(minute / 12),
-            BLACK_PEN,
-            1,
-        );
-        DrawFatHand(1, i32::from(minute), BLACK_PEN, 0);
-        DrawHand(1, i32::from(second), BG_PEN, 80, R2_NOT);
-        lpcirTab = std::ptr::null();
+    let center = Point {
+        x: i32::from(w) / 2,
+        y: i32::from(h) / 2,
+    };
+    let radius = side / 2 - (side / 22).max(4);
+    let point = |pos: usize, scale: i32| -> Point {
+        let p = table[pos % 60];
+        let d = radius * scale;
+        let axis = |v: i32| ((i64::from(v) * i64::from(d)) as f64 / 800000.0).round() as i32;
+        Point {
+            x: center.x + axis(p.x),
+            y: center.y + axis(p.y),
+        }
+    };
+    let box_at = |p: Point, half: i32| Rect {
+        left: p.x - half,
+        top: p.y - half,
+        right: p.x + half + 1,
+        bottom: p.y + half + 1,
+    };
+    let mut ops = Vec::with_capacity(200);
+    let face = box_at(center, side / 2 - 1);
+    ops.push(Draw::Fill(face, Ink::Face));
+    // Each minute is marked, with raised square markers at five-minute intervals.
+    for pos in 0..60 {
+        let p = point(pos, 100);
+        if pos % 5 == 0 {
+            let half = (side / 70).max(2);
+            let marker = box_at(p, half);
+            ops.push(Draw::Fill(marker, Ink::Blob));
+            ops.push(Draw::Outline(marker, Ink::Shadow));
+            ops.push(Draw::Line(
+                Point {
+                    x: marker.left,
+                    y: marker.top,
+                },
+                Point {
+                    x: marker.right - 1,
+                    y: marker.top,
+                },
+                Ink::White,
+                false,
+            ));
+            ops.push(Draw::Line(
+                Point {
+                    x: marker.left,
+                    y: marker.top,
+                },
+                Point {
+                    x: marker.left,
+                    y: marker.bottom - 1,
+                },
+                Ink::Highlight,
+                false,
+            ));
+        } else {
+            ops.push(Draw::Fill(box_at(p, (side / 260).max(1)), Ink::Black));
+        }
     }
-    Ok(HOST.lock().unwrap().take().unwrap().ops)
+    // Use the resource directions to form two contrasting filled pointer shapes.
+    let mut hand = |position: usize, length: i32, half_width: i32| {
+        let tip = point(position, length);
+        let shoulder = point(position, 15);
+        let dx = tip.x - center.x;
+        let dy = tip.y - center.y;
+        let norm = (f64::from(dx).hypot(f64::from(dy))).max(1.0);
+        for offset in -half_width..=half_width {
+            let base = Point {
+                x: shoulder.x + (-f64::from(dy) * f64::from(offset) / norm).round() as i32,
+                y: shoulder.y + (f64::from(dx) * f64::from(offset) / norm).round() as i32,
+            };
+            ops.push(Draw::Line(base, tip, Ink::Black, false));
+        }
+    };
+    hand(
+        usize::from(hour % 12) * 5 + usize::from(minute / 12),
+        57,
+        (side / 55).max(2),
+    );
+    hand(usize::from(minute), 88, (side / 85).max(1));
+    ops.push(Draw::Fill(box_at(center, (side / 100).max(1)), Ink::Black));
+    ops.push(Draw::Line(
+        center,
+        point(usize::from(second), 80),
+        Ink::Face,
+        true,
+    ));
+    Ok(ops)
 }
 fn current_time() -> Result<(u8, u8, u8)> {
     let out = std::process::Command::new("date")
@@ -456,7 +325,7 @@ pub fn run(table: &[Point], title: &str, smoke: bool) -> Result<()> {
             .reply()?
             .data;
         if ops.len() < 48 || other.len() != ops.len() || first == second {
-            return Err("original clock rendering failed".into());
+            return Err("native clock rendering failed".into());
         }
         let inverted = ops
             .iter()
@@ -467,7 +336,7 @@ pub fn run(table: &[Point], title: &str, smoke: bool) -> Result<()> {
             .filter(|op| matches!(op, Draw::Outline(..)))
             .count();
         if inverted != 1 || outlined != 12 {
-            return Err("original GDI primitive count mismatch".into());
+            return Err("native clock marker count mismatch".into());
         }
         println!(
             "CLOCK_ORIGINAL_X11_RENDER_OK primitives={} markers={} invert={} image_changed=true",
@@ -536,9 +405,32 @@ pub fn read_title(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn muldiv_signed() {
-        assert_eq!(MulDiv(5, 1, 2), 3);
-        assert_eq!(MulDiv(-5, 1, 2), -3);
-        assert_eq!(MulDiv(1, 1, 0), -1)
+    fn resource_directions_and_clock_geometry() {
+        let table: Vec<_> = (0..60)
+            .map(|n| {
+                let angle = f64::from(n) * std::f64::consts::TAU / 60.0;
+                Point {
+                    x: (angle.sin() * 7999.0).round() as i32,
+                    y: (-angle.cos() * 7999.0).round() as i32,
+                }
+            })
+            .collect();
+        let first = render(&table, 320, 320, 800, 0, 0, 0).unwrap();
+        let second = render(&table, 320, 320, 800, 3, 15, 30).unwrap();
+        assert!(first != second);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|op| matches!(op, Draw::Outline(..)))
+                .count(),
+            12
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|op| matches!(op, Draw::Line(_, _, _, true)))
+                .count(),
+            1
+        );
     }
 }

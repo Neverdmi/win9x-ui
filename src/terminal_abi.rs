@@ -1,277 +1,239 @@
-//! Terminal screen host for original MODEMINP.C functions.
-//! The X11 frontend owns the local PTY; this module handles display bytes only.
-#![allow(non_snake_case, non_upper_case_globals)]
-use std::ptr;
+//! Independent bounded ASCII terminal screen parser. PTY ownership stays in terminal_pty.
+use std::cell::RefCell;
 pub const COLS: usize = 80;
 pub const ROWS: usize = 24;
-const STRIDE: usize = 82;
-type Proc = unsafe extern "C" fn();
-macro_rules! ints{($($name:ident=$v:expr),*)=>{$(#[no_mangle]pub static mut $name:i32=$v;)*}}
-macro_rules! bytes{($($name:ident),*)=>{$(#[no_mangle]pub static mut $name:u8=0;)*}}
-ints!(
-    curLin = 0,
-    curCol = 0,
-    saveLin = 0,
-    saveCol = 0,
-    maxChars = 80,
-    maxScreenLine = 23,
-    savTopLine = 0,
-    scrRgnBeg = 0,
-    scrRgnEnd = 23,
-    statusLine = 0,
-    originMode = 0,
-    protectMode = 0,
-    chInsMode = 0,
-    termDirty = 0,
-    decPrivate = 0,
-    heathPrivate = 0,
-    argNdx = 0,
-    argCount = 0,
-    ansiArg = 0,
-    p1 = 0,
-    p2 = 0
-);
-bytes!(curAttrib, chAscii, ch);
-#[no_mangle]
-pub static mut argList: [i32; 11] = [0; 11];
-#[no_mangle]
-pub static mut attrib: [[u8; 134]; 25] = [[0; 134]; 25];
-#[no_mangle]
-pub static mut line25: [u8; 82] = [b' '; 82];
-#[no_mangle]
-pub static mut tabs: [u8; 132] = [0; 132];
-#[repr(C)]
-pub struct Text {
-    hText: u16,
+#[derive(Default)]
+enum Parser {
+    #[default]
+    Text,
+    Escape,
+    Csi(Vec<u8>),
+    Discard,
 }
-#[repr(C)]
-pub struct Term {
-    flags: u32,
+struct Screen {
+    text: [[u8; COLS]; ROWS],
+    attrs: [[u8; COLS]; ROWS],
+    attr: u8,
+    cursor: (usize, usize),
+    saved: (usize, usize),
+    tabs: [bool; COLS],
+    parser: Parser,
 }
-#[repr(C)]
-pub struct Params {
-    emulate: i32,
-}
-#[no_mangle]
-pub static mut hTE: Text = Text { hText: 1 };
-#[no_mangle]
-pub static mut termData: Term = Term { flags: 0 };
-#[no_mangle]
-pub static mut trmParams: Params = Params { emulate: 0 };
-#[no_mangle]
-pub static mut termState: Option<Proc> = None;
-#[no_mangle]
-pub static mut pEscTable: [Option<Proc>; 128] = [None; 128];
-#[no_mangle]
-pub static mut aEscTable: [Option<Proc>; 128] = [None; 128];
-static mut TEXT: [[u8; STRIDE]; ROWS] = [[b' '; STRIDE]; ROWS];
-static mut SEQ_LEN: usize = 0;
-static mut DIGITS: usize = 0;
-static mut SEMIS: usize = 0;
-extern "C" {
-    fn putChar(ch: i32);
-    fn pCursRelative(dh: i32, dv: i32);
-    fn pCR();
-    fn pBackSpace();
-    fn pTab();
-    fn pSetTab();
-    fn pSaveCursorPos();
-    fn pRestoreCursorPos();
-    fn pNullState();
-    fn pEscSequence();
-    fn pAnsiState();
-    fn pClrScr();
-    fn aCursor();
-    fn aCursUp();
-    fn aCursDn();
-    fn aCursRt();
-    fn aCursLt();
-    fn aClearTabs();
-    fn aVideo();
-    fn aClrEol();
-    fn aClrEop();
-}
-pub fn reset() {
-    unsafe {
-        TEXT = [[b' '; STRIDE]; ROWS];
-        attrib = [[0; 134]; 25];
-        line25 = [b' '; 82];
-        curAttrib = 0;
-        curCol = 0;
-        curLin = 0;
-        saveCol = 0;
-        saveLin = 0;
-        termState = None;
-        SEQ_LEN = 0;
-        DIGITS = 0;
-        SEMIS = 0;
-        statusLine = 0;
-        protectMode = 0;
-        originMode = 0;
-        argNdx = 0;
-        argCount = 0;
-        ansiArg = 0;
-        decPrivate = 0;
-        heathPrivate = 0;
-        for n in 0..132 {
-            tabs[n] = u8::from(n % 8 == 0);
-        }
-        pEscTable = [Some(pNullState); 128];
-        aEscTable = [Some(pNullState); 128];
-        for (i, f) in [
-            (b'[', pAnsiState as Proc),
-            (b'7', pSaveCursorPos),
-            (b'8', pRestoreCursorPos),
-            (b'H', pSetTab),
-        ] {
-            pEscTable[i as usize] = Some(f);
-        }
-        for (i, f) in [
-            (b'H', aCursor as Proc),
-            (b'f', aCursor),
-            (b'A', aCursUp),
-            (b'B', aCursDn),
-            (b'C', aCursRt),
-            (b'D', aCursLt),
-            (b'J', aClrEop),
-            (b'K', aClrEol),
-            (b'm', aVideo),
-            (b'g', aClearTabs),
-        ] {
-            aEscTable[i as usize] = Some(f);
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            text: [[b' '; COLS]; ROWS],
+            attrs: [[0; COLS]; ROWS],
+            attr: 0,
+            cursor: (0, 0),
+            saved: (0, 0),
+            tabs: std::array::from_fn(|i| i % 8 == 0),
+            parser: Parser::Text,
         }
     }
 }
-fn linefeed() {
-    unsafe {
-        if curLin < maxScreenLine {
-            pCursRelative(0, 1);
+impl Screen {
+    fn erase(&mut self, r: usize, start: usize, end: usize) {
+        self.text[r][start..end].fill(b' ');
+        self.attrs[r][start..end].fill(0);
+    }
+    fn clear(&mut self) {
+        for r in 0..ROWS {
+            self.erase(r, 0, COLS);
+        }
+        self.cursor = (0, 0);
+    }
+    fn linefeed(&mut self) {
+        if self.cursor.0 + 1 < ROWS {
+            self.cursor.0 += 1;
         } else {
-            for r in 0..ROWS - 1 {
-                TEXT[r] = TEXT[r + 1];
-                attrib[r] = attrib[r + 1];
-            }
-            TEXT[ROWS - 1] = [b' '; STRIDE];
-            attrib[ROWS - 1] = [0; 134];
+            self.text.rotate_left(1);
+            self.attrs.rotate_left(1);
+            self.erase(ROWS - 1, 0, COLS);
         }
     }
-}
-pub fn feed(data: &[u8]) {
-    // Guard the historical parser's unbounded digit accumulator/trailing
-    // parameter write and restrict to ASCII scratch transcript inputs.
-    for &b in data.iter().take(4096) {
-        unsafe {
-            if b == 27 {
-                termState = Some(pEscSequence);
-                SEQ_LEN = 0;
-                DIGITS = 0;
-                SEMIS = 0;
-                continue;
-            }
-            if let Some(handler) = termState {
-                SEQ_LEN += 1;
-                if b.is_ascii_digit() {
-                    DIGITS += 1;
-                } else {
-                    DIGITS = 0;
-                }
-                if b == b';' {
-                    SEMIS += 1;
-                }
-                if SEQ_LEN > 40
-                    || DIGITS > 3
-                    || SEMIS > 8
-                    || !b.is_ascii()
-                    || b == b'?'
-                    || b == b'>'
-                {
-                    termState = None;
-                    continue;
-                }
-                chAscii = b;
-                ch = b;
-                handler();
-                continue;
-            }
-            match b {
-                13 => pCR(),
-                10 => linefeed(),
-                8 => pBackSpace(),
-                9 => pTab(),
-                12 => pClrScr(),
-                32..=126 => {
-                    putChar(i32::from(b));
-                    if curCol < maxChars - 1 {
-                        pCursRelative(1, 0);
-                    } else {
-                        pCR();
-                        linefeed();
-                    }
-                }
-                _ => {}
-            }
+    fn print(&mut self, b: u8) {
+        let (r, c) = self.cursor;
+        self.text[r][c] = b;
+        self.attrs[r][c] = self.attr;
+        if c + 1 < COLS {
+            self.cursor.1 += 1;
+        } else {
+            self.cursor.1 = 0;
+            self.linefeed();
         }
     }
-}
-pub fn clear() {
-    unsafe {
-        pClrScr();
-        statusLine = 0;
-    }
-}
-pub fn cursor() -> (usize, usize) {
-    unsafe { (curLin as usize, curCol as usize) }
-}
-pub fn row(r: usize) -> Vec<u8> {
-    if r >= ROWS {
-        return vec![];
-    }
-    unsafe { TEXT[r][..COLS].to_vec() }
-}
-pub fn attribute(r: usize, c: usize) -> u8 {
-    if r >= ROWS || c >= COLS {
-        return 0;
-    }
-    unsafe { attrib[r][c] & 0x3f }
-}
-#[no_mangle]
-extern "C" fn GlobalLock(_: u16) -> *mut u8 {
-    ptr::addr_of_mut!(TEXT).cast()
-}
-#[no_mangle]
-extern "C" fn GlobalUnlock(_: u16) {}
-#[no_mangle]
-extern "C" fn blockMove(src: *mut u8, dst: *mut u8, n: i32) {
-    if n > 0 && n <= 4096 {
-        unsafe {
-            ptr::copy(src, dst, n as usize);
-        }
-    }
-}
-#[no_mangle]
-extern "C" fn termCleanUp() {}
-#[no_mangle]
-extern "C" fn clrChars(r: i32, start: i32, end: i32) {
-    unsafe {
-        if r < 0 || r >= ROWS as i32 {
+    fn csi(&mut self, seq: &[u8], final_byte: u8) {
+        if seq.iter().any(|b| !b.is_ascii_digit() && *b != b';') {
             return;
         }
-        for c in start.max(0)..=end.min(COLS as i32 - 1) {
-            TEXT[r as usize][c as usize] = b' ';
-            attrib[r as usize][c as usize] = 0;
+        let args: Vec<usize> = seq
+            .split(|b| *b == b';')
+            .map(|n| {
+                n.iter().fold(0usize, |a, b| {
+                    a.saturating_mul(10).saturating_add(usize::from(*b - b'0'))
+                })
+            })
+            .collect();
+        let get =
+            |i: usize, default: usize| args.get(i).copied().filter(|&v| v > 0).unwrap_or(default);
+        let (r, c) = self.cursor;
+        match final_byte {
+            b'H' | b'f' => {
+                self.cursor = (
+                    get(0, 1).saturating_sub(1).min(ROWS - 1),
+                    get(1, 1).saturating_sub(1).min(COLS - 1),
+                )
+            }
+            b'A' => self.cursor.0 = r.saturating_sub(get(0, 1)),
+            b'B' => self.cursor.0 = r.saturating_add(get(0, 1)).min(ROWS - 1),
+            b'C' => self.cursor.1 = c.saturating_add(get(0, 1)).min(COLS - 1),
+            b'D' => self.cursor.1 = c.saturating_sub(get(0, 1)),
+            b'J' => match get(0, 0) {
+                0 => {
+                    self.erase(r, c, COLS);
+                    for row in r + 1..ROWS {
+                        self.erase(row, 0, COLS);
+                    }
+                }
+                1 => {
+                    for row in 0..r {
+                        self.erase(row, 0, COLS);
+                    }
+                    self.erase(r, 0, c + 1);
+                }
+                2 => self.clear(),
+                _ => {}
+            },
+            b'K' => match get(0, 0) {
+                0 => self.erase(r, c, COLS),
+                1 => self.erase(r, 0, c + 1),
+                2 => self.erase(r, 0, COLS),
+                _ => {}
+            },
+            b'm' => {
+                for a in args {
+                    match a {
+                        0 => self.attr = 0,
+                        1 => self.attr |= 1,
+                        4 => self.attr |= 8,
+                        5 => self.attr |= 4,
+                        7 => self.attr |= 2,
+                        22 => self.attr &= !1,
+                        24 => self.attr &= !8,
+                        25 => self.attr &= !4,
+                        27 => self.attr &= !2,
+                        _ => {}
+                    }
+                }
+            }
+            b'g' => match get(0, 0) {
+                0 => self.tabs[c] = false,
+                3 => self.tabs.fill(false),
+                _ => {}
+            },
+            _ => {}
         }
     }
-}
-#[no_mangle]
-extern "C" fn clrLines(first: i32, last: i32) {
-    for r in first.max(0)..=last.min(ROWS as i32 - 1) {
-        clrChars(r, 0, COLS as i32 - 1);
+    fn feed(&mut self, b: u8) {
+        if b == 27 {
+            self.parser = Parser::Escape;
+            return;
+        }
+        let prev = std::mem::take(&mut self.parser);
+        self.parser = match prev {
+            Parser::Text => {
+                match b {
+                    13 => self.cursor.1 = 0,
+                    10 => self.linefeed(),
+                    8 => self.cursor.1 = self.cursor.1.saturating_sub(1),
+                    9 => {
+                        self.cursor.1 = ((self.cursor.1 + 1)..COLS)
+                            .find(|&i| self.tabs[i])
+                            .unwrap_or(COLS - 1)
+                    }
+                    12 => self.clear(),
+                    32..=126 => self.print(b),
+                    _ => {}
+                }
+                Parser::Text
+            }
+            Parser::Escape => match b {
+                b'[' => Parser::Csi(Vec::new()),
+                b'7' => {
+                    self.saved = self.cursor;
+                    Parser::Text
+                }
+                b'8' => {
+                    self.cursor = self.saved;
+                    Parser::Text
+                }
+                b'H' => {
+                    self.tabs[self.cursor.1] = true;
+                    Parser::Text
+                }
+                _ => Parser::Text,
+            },
+            Parser::Csi(mut seq) => {
+                if (0x40..=0x7e).contains(&b) {
+                    if seq.split(|b| *b == b';').all(|n| n.len() <= 3) {
+                        self.csi(&seq, b);
+                    }
+                    Parser::Text
+                } else if seq.len() < 40
+                    && (b.is_ascii_digit() || b == b';')
+                    && seq.iter().filter(|&&b| b == b';').count() < 9
+                {
+                    seq.push(b);
+                    Parser::Csi(seq)
+                } else {
+                    Parser::Discard
+                }
+            }
+            Parser::Discard => {
+                if (0x40..=0x7e).contains(&b) {
+                    Parser::Text
+                } else {
+                    Parser::Discard
+                }
+            }
+        };
     }
 }
-#[no_mangle]
-extern "C" fn getUnprot(r: i32, c: i32, out_r: *mut i32, out_c: *mut i32) {
-    unsafe {
-        *out_r = r;
-        *out_c = c;
-    }
+thread_local! {static SCREEN:RefCell<Screen>=RefCell::new(Screen::default());}
+pub fn reset() {
+    SCREEN.with(|s| *s.borrow_mut() = Screen::default());
+}
+pub fn clear() {
+    SCREEN.with(|s| s.borrow_mut().clear());
+}
+pub fn feed(data: &[u8]) {
+    SCREEN.with(|s| {
+        let mut s = s.borrow_mut();
+        for &b in data {
+            s.feed(b);
+        }
+    });
+}
+pub fn cursor() -> (usize, usize) {
+    SCREEN.with(|s| s.borrow().cursor)
+}
+pub fn row(r: usize) -> Vec<u8> {
+    SCREEN.with(|s| {
+        s.borrow()
+            .text
+            .get(r)
+            .map(|r| r.to_vec())
+            .unwrap_or_default()
+    })
+}
+pub fn attribute(r: usize, c: usize) -> u8 {
+    SCREEN.with(|s| {
+        s.borrow()
+            .attrs
+            .get(r)
+            .and_then(|r| r.get(c))
+            .copied()
+            .unwrap_or(0)
+    })
 }

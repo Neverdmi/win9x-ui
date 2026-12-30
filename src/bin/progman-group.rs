@@ -598,7 +598,7 @@ fn main() -> R<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--proof"] {
         pm::proof()?;
-        println!("ORIGINAL_PROGMAN_GROUP_PROOF_OK seven native original routines");
+        println!("RUST_PROGMAN_GROUP_PROOF_OK selection, icon placement, stacking and hit testing");
         return Ok(());
     }
     if args.len() == 2 && args[0] == "--inspect" {

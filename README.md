@@ -2,7 +2,7 @@
 
 Experimental native Linux port of the Windows 3.x graphical shell, with new Rust host components and locally compiled original application routines.
 
-This is a source-port project, not a theme, a re-creation of screenshots, or Win16 binary emulation. The new host code links individual original routines from a separately supplied local source tree. The original code, artwork, resources, generated C objects and original-linked binaries are **not included** in this repository. Supply only material that you are authorized to use and distribute. Standard builds do not need any original files.
+This is a source-port project, not a theme, a re-creation of screenshots, or Win16 binary emulation. The new host code links individual original routines from the Windows 3.x source tree. The selected source and resource inputs used by the full native build are under `local-original/`. They remain third-party material; their presence does not establish a redistribution license. Generated C objects and original-linked binaries are not included. Standard Rust-only builds do not need the original files.
 
 ## What runs now (X11)
 
@@ -33,6 +33,32 @@ cargo test --locked
 
 This builds the generic resource probe and experimental X11 window host. Each original-handler target must be built **separately** with the matching private object and feature. Enabling all features in one build is deliberately unsupported: the original Win16 applications can export overlapping symbol names. See the per-component instructions below.
 
+## Build and run the full local X11 session (Debian x86-64)
+
+Install the compiler, Python, and X11 development/test dependencies:
+
+```sh
+sudo apt install build-essential python3 rustc cargo libx11-dev libxtst-dev xvfb xauth xserver-xephyr xfonts-base
+```
+
+Use a sufficiently recent stable Rust toolchain. Run from the repository root;
+the output directories must not already exist.
+
+```sh
+python3 tools/local-desktop.py build local-original ../win31-build
+python3 tools/local-desktop.py session local-original ../win31-session ../win31-build/bin
+```
+
+From a terminal in an existing graphical session, start a private X server
+and launch the native desktop:
+
+```sh
+Xephyr :99 -screen 1024x768 -nolisten tcp &
+python3 tools/run-session.py --display :99 --manifest ../win31-session/session.json
+```
+
+See [Native X11 session runner](docs/native-x11-session.md) for headless testing
+and details.
 ## Run original menu resource probe
 
 ```sh

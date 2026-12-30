@@ -52,7 +52,7 @@ Build the original-handler applications once (skip this if the earlier
 `python3 tools/local-desktop.py build local-original ../win31-build` completed):
 
 ```sh
-winui build
+python3 tools/local-desktop.py build local-original ../win31-build
 ```
 
 At a **local text console**, start a real Xorg desktop:

@@ -9,8 +9,6 @@ use std::{
 const HELP: &str = "\
 winui start     Start a real Xorg session from a local text console.
 winui session   Run the desktop on the X display supplied by startx/xinit.
-winui prepare   Generate the session manifest from existing native binaries.
-winui build     Build the native applications into a new output directory.
 
 Optional environment variables: WINUI_ROOT, WINUI_BUILD_DIR, WINUI_SESSION_DIR.
 The defaults use the checkout and its sibling win31-build / win31-session
@@ -71,16 +69,6 @@ impl Layout {
         })
     }
 
-    fn helper(&self, mode: &str, out: &Path) -> Command {
-        let mut c = Command::new("python3");
-        c.arg(self.root.join("tools/local-desktop.py"))
-            .arg(mode)
-            .arg(&self.source)
-            .arg(out)
-            .current_dir(&self.root);
-        c
-    }
-
     fn prepare(&self) -> io::Result<()> {
         let manifest = self.session.join("session.json");
         if manifest.is_file() {
@@ -88,7 +76,7 @@ impl Layout {
         }
         if !self.build.join("bin").is_dir() {
             return Err(io::Error::other(
-                "native applications not built: run winui build first",
+                "native applications not built: complete the documented application build first",
             ));
         }
         if self.session.exists() {
@@ -97,19 +85,15 @@ impl Layout {
             ));
         }
         checked(
-            self.helper("session", &self.session)
+            Command::new("python3")
+                .arg(self.root.join("tools/local-desktop.py"))
+                .arg("session")
+                .arg(&self.source)
+                .arg(&self.session)
+                .current_dir(&self.root)
                 .arg(self.build.join("bin"))
                 .status()?,
         )
-    }
-
-    fn build(&self) -> io::Result<()> {
-        if self.build.exists() {
-            return Err(io::Error::other(
-                "build directory already exists; keep the existing files or set WINUI_BUILD_DIR to a fresh path",
-            ));
-        }
-        checked(self.helper("build", &self.build).status()?)
     }
 
     fn propagate(&self, c: &mut Command) {
@@ -167,7 +151,7 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other("expected one command; see winui --help"));
     }
     let cmd = args[0].to_str().unwrap_or("");
-    if !matches!(cmd, "start" | "session" | "prepare" | "build") {
+    if !matches!(cmd, "start" | "session") {
         return Err(io::Error::other("unknown command; see winui --help"));
     }
     if cfg!(not(target_os = "linux")) {
@@ -175,8 +159,6 @@ fn run() -> io::Result<()> {
     }
     let layout = Layout::find()?;
     match cmd {
-        "build" => layout.build(),
-        "prepare" => layout.prepare(),
         "start" => {
             if env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
                 return Err(io::Error::other(

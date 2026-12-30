@@ -81,7 +81,10 @@ def main():
         manifest = session / "session.json"
         assert manifest.is_file()
         prior = manifest.read_bytes()
-        subprocess.run([exe, "prepare"], env=env, check=True)
+        subprocess.run([exe, "start"], env=start_env, check=True, capture_output=True)
+        for invalid in ("build", "prepare"):
+            result = subprocess.run([exe, invalid], env=env, capture_output=True, text=True)
+            assert result.returncode != 0 and "unknown command" in result.stderr
         assert manifest.read_bytes() == prior
         refused = subprocess.run([exe, "start"], env=env, capture_output=True, text=True)
         assert refused.returncode != 0 and "already set" in refused.stderr

@@ -6,7 +6,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y build-essential python3 xvfb xauth libx11-6 libxfixes3 libxtst6
+      - run: sudo apt-get update && sudo apt-get install -y build-essential python3 xvfb xauth xfonts-base vim libx11-6 libxfixes3 libxtst6
       - run: python3 tools/check-resource-only.py
       - run: cargo fmt --check
       - run: cargo test --locked --no-default-features
@@ -15,6 +15,7 @@ jobs:
       - run: target/release/accessory-calc local-original/apps/calc/messages/usa/CALC.RC local-original/apps/calc/messages/usa/CALC.DLG --proof
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-host-wm.py "$PWD/target/release/win31-host-wm"
       - run: xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' python3 tools/test-winui.py "$PWD/target/release/winui" "$PWD/target/release"
+      - run: xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' python3 tools/test-session-memory.py "$PWD/target/release"
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-cursor.py "$PWD/target/release/win31-framed-wm" "$PWD/local-original/drivers/display/4plane/rc_med"
       - run: xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' python3 tools/test-terminal-pty.py "$PWD/target/release/terminal-native" "$PWD/local-original/apps/terminal/messages/usa/DYNACOMM.RC"
       - run: xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 tests/control-panel-modern-x11.py "$PWD/target/release/control-panel"

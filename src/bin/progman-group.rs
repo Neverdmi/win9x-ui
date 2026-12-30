@@ -5,10 +5,15 @@ mod progman_group;
 use progman_group::{
     self as pm, GroupFile, GroupFileItem, GroupLayout, IconImage, Metrics, Point, Rect,
 };
-use std::{collections::BTreeMap, error::Error};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+};
 use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::*;
-use x11rb::protocol::Event;
+use x11rb::protocol::{ErrorKind, Event};
 use x11rb::wrapper::ConnectionExt as _;
 
 type R<T> = Result<T, Box<dyn Error>>;
@@ -275,22 +280,39 @@ fn reveal_selected(group: &GroupLayout, size: (i32, i32), top: i32, scroll: &mut
     }
 }
 
-fn gui(
+struct GroupArgs {
     file: GroupFile,
     icon: IconImage,
     icons: BTreeMap<u16, IconImage>,
     smoke: bool,
     launches: pm::LaunchMap,
-    mut menu: Option<MenuHost>,
+    menu: Option<MenuHost>,
     position: (i16, i16),
-) -> R<()> {
-    let (conn, screen_no) = x11rb::connect(None)?;
+}
+
+type Handler<'a> = Box<dyn FnMut(Event) -> R<bool> + 'a>;
+
+fn setup_group<'a>(
+    args: GroupArgs,
+    conn: &'a x11rb::rust_connection::RustConnection,
+    screen_no: usize,
+    font: u32,
+    fm: &QueryFontReply,
+    colors: &'a RefCell<BTreeMap<[u8; 3], u32>>,
+) -> R<Option<(u32, Handler<'a>)>> {
+    let GroupArgs {
+        file,
+        icon,
+        icons,
+        smoke,
+        launches,
+        mut menu,
+        position,
+    } = args;
     let screen = &conn.setup().roots[screen_no];
     let win = conn.generate_id()?;
     let gc = conn.generate_id()?;
-    let font = conn.generate_id()?;
-    conn.open_font(font, b"fixed")?.check()?;
-    let fm = conn.query_font(font)?.reply()?;
+    let font_ascent = fm.font_ascent;
     let metrics = Metrics {
         icon_w: icon.width as i32,
         icon_h: icon.height as i32,
@@ -379,120 +401,123 @@ fn gui(
         .check()?;
     conn.map_window(win)?.check()?;
     conn.flush()?;
-    let mut colors = BTreeMap::new();
     let mut size = (metrics.width, metrics.height + group_y);
     let mut scroll = 0i32;
-    let mut redraw =
-        |group: &GroupLayout, size: (i32, i32), menu: Option<&MenuHost>, scroll: i32| -> R<()> {
-            paint(&conn, win, gc, white, Rect::new(0, 0, size.0, size.1))?;
-            let limit = scroll_limit(group, size, group_y);
-            let viewport = Rect::new(
-                0,
-                group_y,
-                if limit > 0 {
-                    size.0 - SCROLLBAR
-                } else {
-                    size.0
-                },
-                size.1,
-            );
-            conn.set_clip_rectangles(ClipOrdering::UNSORTED, gc, 0, 0, &[xrect(viewport)])?;
-            for (index, item) in group.positions().iter().enumerate().rev() {
-                let icon_rect = shift_y(item.icon, group_y - scroll);
-                let title_rect = shift_y(item.title_rect, group_y - scroll);
-                if icon_rect.intersection(viewport).is_none()
-                    && title_rect.intersection(viewport).is_none()
-                {
-                    continue;
-                }
-                raster(
-                    &conn,
-                    win,
-                    gc,
-                    screen.default_colormap,
-                    icons.get(&item.id).unwrap_or(&icon),
-                    icon_rect,
-                    &mut colors,
-                )?;
-                let chosen = index == 0;
-                let bg = if chosen { blue } else { white };
-                let fg = if chosen { white } else { black };
-                paint(&conn, win, gc, bg, title_rect)?;
-                conn.change_gc(gc, &ChangeGCAux::new().background(bg))?;
-                let max =
-                    ((metrics.cell_w - 2 * metrics.padding) / metrics.glyph_w).max(1) as usize;
-                for (line, s) in pm::title_lines(&item.name, max, metrics.wrap)
-                    .iter()
-                    .enumerate()
-                {
-                    let width = s.chars().count() as i32 * metrics.glyph_w;
-                    label(
-                        &conn,
-                        win,
-                        gc,
-                        fg,
-                        title_rect.left + (title_rect.width() - width) / 2,
-                        title_rect.top
-                            + metrics.border
-                            + i32::from(fm.font_ascent)
-                            + line as i32 * metrics.line_h,
-                        s,
-                    )?;
-                }
-            }
-            conn.change_gc(gc, &ChangeGCAux::new().clip_mask(0u32))?;
+    let icon_shape = (icon.width, icon.height, icons.len());
+    let title = file.title.clone();
+    let redraw = move |group: &GroupLayout,
+                       size: (i32, i32),
+                       menu: Option<&MenuHost>,
+                       scroll: i32|
+          -> R<()> {
+        paint(conn, win, gc, white, Rect::new(0, 0, size.0, size.1))?;
+        let limit = scroll_limit(group, size, group_y);
+        let viewport = Rect::new(
+            0,
+            group_y,
             if limit > 0 {
-                let x = size.0 - SCROLLBAR;
-                let height = (size.1 - group_y).max(1);
-                let thumb = ((height as i64 * height as i64) / i64::from(height + limit))
-                    .clamp(12i64.min(i64::from(height)), i64::from(height))
-                    as i32;
-                let y = group_y
-                    + (i64::from(height - thumb) * i64::from(scroll) / i64::from(limit)) as i32;
-                paint(&conn, win, gc, grey, Rect::new(x, group_y, size.0, size.1))?;
-                paint(
-                    &conn,
+                size.0 - SCROLLBAR
+            } else {
+                size.0
+            },
+            size.1,
+        );
+        conn.set_clip_rectangles(ClipOrdering::UNSORTED, gc, 0, 0, &[xrect(viewport)])?;
+        for (index, item) in group.positions().iter().enumerate().rev() {
+            let icon_rect = shift_y(item.icon, group_y - scroll);
+            let title_rect = shift_y(item.title_rect, group_y - scroll);
+            if icon_rect.intersection(viewport).is_none()
+                && title_rect.intersection(viewport).is_none()
+            {
+                continue;
+            }
+            raster(
+                conn,
+                win,
+                gc,
+                screen.default_colormap,
+                icons.get(&item.id).unwrap_or(&icon),
+                icon_rect,
+                &mut colors.borrow_mut(),
+            )?;
+            let chosen = index == 0;
+            let bg = if chosen { blue } else { white };
+            let fg = if chosen { white } else { black };
+            paint(conn, win, gc, bg, title_rect)?;
+            conn.change_gc(gc, &ChangeGCAux::new().background(bg))?;
+            let max = ((metrics.cell_w - 2 * metrics.padding) / metrics.glyph_w).max(1) as usize;
+            for (line, s) in pm::title_lines(&item.name, max, metrics.wrap)
+                .iter()
+                .enumerate()
+            {
+                let width = s.chars().count() as i32 * metrics.glyph_w;
+                label(
+                    conn,
                     win,
                     gc,
-                    disabled,
-                    Rect::new(x, group_y, x + 1, size.1),
-                )?;
-                paint(
-                    &conn,
-                    win,
-                    gc,
-                    white,
-                    Rect::new(x + 2, y, x + SCROLLBAR - 1, y + thumb),
-                )?;
-                paint(
-                    &conn,
-                    win,
-                    gc,
-                    grey,
-                    Rect::new(x + 3, y + 1, x + SCROLLBAR - 2, y + thumb - 1),
-                )?;
-                paint(
-                    &conn,
-                    win,
-                    gc,
-                    black,
-                    Rect::new(x + 2, y + thumb - 1, x + SCROLLBAR - 1, y + thumb),
+                    fg,
+                    title_rect.left + (title_rect.width() - width) / 2,
+                    title_rect.top
+                        + metrics.border
+                        + i32::from(font_ascent)
+                        + line as i32 * metrics.line_h,
+                    s,
                 )?;
             }
-            if let Some(menu) = menu {
-                draw_menu(
-                    &conn,
-                    win,
-                    gc,
-                    menu,
-                    size.0,
-                    (black, grey, disabled, blue, white),
-                    &file.title,
-                )?;
-            }
-            conn.flush()?;
-            Ok(())
-        };
+        }
+        conn.change_gc(gc, &ChangeGCAux::new().clip_mask(0u32))?;
+        if limit > 0 {
+            let x = size.0 - SCROLLBAR;
+            let height = (size.1 - group_y).max(1);
+            let thumb = ((height as i64 * height as i64) / i64::from(height + limit))
+                .clamp(12i64.min(i64::from(height)), i64::from(height))
+                as i32;
+            let y =
+                group_y + (i64::from(height - thumb) * i64::from(scroll) / i64::from(limit)) as i32;
+            paint(conn, win, gc, grey, Rect::new(x, group_y, size.0, size.1))?;
+            paint(
+                conn,
+                win,
+                gc,
+                disabled,
+                Rect::new(x, group_y, x + 1, size.1),
+            )?;
+            paint(
+                conn,
+                win,
+                gc,
+                white,
+                Rect::new(x + 2, y, x + SCROLLBAR - 1, y + thumb),
+            )?;
+            paint(
+                conn,
+                win,
+                gc,
+                grey,
+                Rect::new(x + 3, y + 1, x + SCROLLBAR - 2, y + thumb - 1),
+            )?;
+            paint(
+                conn,
+                win,
+                gc,
+                black,
+                Rect::new(x + 2, y + thumb - 1, x + SCROLLBAR - 1, y + thumb),
+            )?;
+        }
+        if let Some(menu) = menu {
+            draw_menu(
+                conn,
+                win,
+                gc,
+                menu,
+                size.0,
+                (black, grey, disabled, blue, white),
+                &title,
+            )?;
+        }
+        conn.flush()?;
+        Ok(())
+    };
     redraw(&group, size, menu.as_ref(), scroll)?;
     if smoke {
         let order = group.positions();
@@ -512,16 +537,17 @@ fn gui(
             group.positions().len(),
             g.width,
             g.height,
-            icon.width,
-            icon.height,
-            icons.len()
+            icon_shape.0,
+            icon_shape.1,
+            icon_shape.2
         );
         conn.destroy_window(win)?.check()?;
-        return Ok(());
+        conn.free_gc(gc)?.check()?;
+        return Ok(None);
     }
     let mut last_click: Option<(u16, u32)> = None;
-    loop {
-        match conn.wait_for_event()? {
+    let handler: Handler<'_> = Box::new(move |event| {
+        match event {
             Event::Expose(e) if e.count == 0 => redraw(&group, size, menu.as_ref(), scroll)?,
             Event::ConfigureNotify(e) => {
                 let new_size = (e.width as i32, e.height as i32);
@@ -566,7 +592,7 @@ fn gui(
                             }
                         }
                         redraw(&group, size, menu.as_ref(), scroll)?;
-                        continue;
+                        return Ok(true);
                     }
                 }
                 let limit = scroll_limit(&group, size, group_y);
@@ -577,7 +603,7 @@ fn gui(
                         / i64::from(height)) as i32;
                     last_click = None;
                     redraw(&group, size, menu.as_ref(), scroll)?;
-                    continue;
+                    return Ok(true);
                 }
                 if let Some(id) = group.hit(Point {
                     x: e.event_x as i32,
@@ -646,13 +672,13 @@ fn gui(
                             m.state.close();
                             m.hover = None;
                             redraw(&group, size, menu.as_ref(), scroll)?;
-                            continue;
+                            return Ok(true);
                         }
                     }
-                    continue;
+                    return Ok(true);
                 }
                 if menu.as_ref().is_some_and(|m| m.state.is_open()) {
-                    continue;
+                    return Ok(true);
                 }
                 if map.keysyms.contains(&0xff0d) || map.keysyms.contains(&0xff8d) {
                     if let Some(item) = group.positions().first() {
@@ -684,14 +710,77 @@ fn gui(
                 }
             }
             Event::ClientMessage(e) if e.type_ == protocol && e.data.as_data32()[0] == delete => {
-                break
+                // The client may have been destroyed after its close request.
+                // A stale window error must not tear down its sibling groups.
+                match conn.destroy_window(win)?.check() {
+                    Ok(()) => {}
+                    Err(ReplyError::X11Error(e)) if e.error_kind == ErrorKind::Window => {}
+                    Err(e) => return Err(e.into()),
+                }
+                conn.free_gc(gc)?.check()?;
+                return Ok(false);
             }
-            Event::DestroyNotify(_) => return Ok(()),
+            Event::DestroyNotify(_) => {
+                conn.free_gc(gc)?.check()?;
+                return Ok(false);
+            }
             Event::Error(e) => return Err(format!("X11 draw error: {e:?}").into()),
             _ => {}
         }
+        Ok(true)
+    });
+    Ok(Some((win, handler)))
+}
+
+// All group windows share a single X connection/font and event loop.
+// A closed group releases only its own resources; other group windows
+// continue to receive events just as they did with separate processes.
+fn gui(groups: Vec<GroupArgs>) -> R<()> {
+    let (conn, screen_no) = x11rb::connect(None)?;
+    let font = conn.generate_id()?;
+    conn.open_font(font, b"fixed")?.check()?;
+    let fm = conn.query_font(font)?.reply()?;
+    // The classic icons mostly repeat the same 16-color palette.
+    // Share resolved server pixels across all windows on this colormap.
+    let colors = RefCell::new(BTreeMap::new());
+    let mut windows = BTreeMap::new();
+    let mut closed = BTreeSet::new();
+    for args in groups {
+        if let Some((id, handler)) = setup_group(args, &conn, screen_no, font, &fm, &colors)? {
+            windows.insert(id, handler);
+        }
     }
-    conn.destroy_window(win)?.check()?;
+    // query_font contains the full glyph table; groups retain just metrics.
+    drop(fm);
+    conn.flush()?;
+    while !windows.is_empty() {
+        let event = conn.wait_for_event()?;
+        let id = match &event {
+            Event::Expose(e) => e.window,
+            Event::ConfigureNotify(e) => e.window,
+            Event::ButtonPress(e) => e.event,
+            Event::MotionNotify(e) => e.event,
+            Event::FocusOut(e) => e.event,
+            Event::KeyPress(e) => e.event,
+            Event::ClientMessage(e) => e.window,
+            Event::DestroyNotify(e) => e.window,
+            Event::Error(e)
+                if matches!(e.error_kind, ErrorKind::Window | ErrorKind::Drawable)
+                    && closed.contains(&e.bad_value) =>
+            {
+                // Unchecked draw requests racing a known window destruction.
+                continue;
+            }
+            Event::Error(e) => return Err(format!("X11 draw error: {e:?}").into()),
+            _ => continue,
+        };
+        if let Some(handler) = windows.get_mut(&id) {
+            if !handler(event)? {
+                windows.remove(&id);
+                closed.insert(id);
+            }
+        }
+    }
     Ok(())
 }
 fn read_icon(path: &std::path::Path) -> R<IconImage> {
@@ -762,6 +851,33 @@ fn main() -> R<()> {
         }
         return Ok(());
     }
+    if args.first().is_some_and(|a| a == "--session-groups") {
+        let mut rows = args[1..].iter();
+        let mut groups = Vec::new();
+        while let Some(count) = rows.next() {
+            let n = count.parse::<usize>()?;
+            if !(2..128).contains(&n) || groups.len() >= 32 {
+                return Err("invalid group argument count".into());
+            }
+            let fields: Vec<String> = rows.by_ref().take(n).cloned().collect();
+            if fields.len() != n {
+                return Err("truncated group arguments".into());
+            }
+            let group = parse_group(&fields)?;
+            if group.smoke {
+                return Err("smoke is not a session group".into());
+            }
+            groups.push(group);
+        }
+        if groups.is_empty() {
+            return Err("missing session group".into());
+        }
+        return gui(groups);
+    }
+    gui(vec![parse_group(&args)?])
+}
+
+fn parse_group(args: &[String]) -> R<GroupArgs> {
     if args.len() < 2 {
         return Err("usage: progman-group --proof | --inspect GROUP.GRP | GROUP.GRP DEFAULT.ICO [--smoke] [--launch-map FILE] [--icon-root DIR] [--menu RC --header H --menu-launch-map FILE] | --fixture DEFAULT.ICO [same options]".into());
     }
@@ -894,13 +1010,13 @@ fn main() -> R<()> {
         }
         _ => return Err("--menu and --header must be supplied together".into()),
     };
-    gui(
+    Ok(GroupArgs {
         file,
         icon,
         icons,
         smoke,
         launches,
         menu,
-        position.unwrap_or((0, 0)),
-    )
+        position: position.unwrap_or((0, 0)),
+    })
 }

@@ -211,12 +211,14 @@ pub fn run(path: &Path, bin_dir: &Path, display: &str) -> io::Result<()> {
         if stopping() {
             return Ok(());
         }
+        // Reuse one Program Manager process and one X11 connection for all
+        // independent groups. Each manifest row was validated by load().
+        let mut groups = Command::new(&apps[0][0]);
+        groups.arg("--session-groups").env("DISPLAY", display);
         for args in &apps {
-            if stopping() {
-                return Ok(());
-            }
-            children.0.push(program(args, display).spawn()?);
+            groups.arg((args.len() - 1).to_string()).args(&args[1..]);
         }
+        children.0.push(groups.spawn()?);
         println!("WIN31_SESSION_STARTED apps={}", apps.len());
         io::stdout().flush()?;
         loop {

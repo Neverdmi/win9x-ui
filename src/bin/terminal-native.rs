@@ -29,7 +29,18 @@ type Res<T> = Result<T, Box<dyn Error>>;
 fn demo(rows: usize, cols: usize) {
     host::reset();
     host::resize(rows, cols);
-    host::feed(b"Terminal scratch transcript\r\n\x1b[1mANSI terminal handler\x1b[0m\r\nTab:\tcolumn 8\r\n\x1b[6;3HCursor moved by native CSI parser\r\nType here: ");
+    host::feed(b"\x1b[1;96mWinUI Terminal\x1b[0m  \x1b[90m- native Rust / X11\x1b[0m\r\n");
+    host::feed(b"\x1b[1;32mANSI colors\x1b[0m  \x1b[31mred\x1b[0m  \x1b[33myellow\x1b[0m  \x1b[34mblue\x1b[0m\r\n");
+    host::feed("UTF-8  \x1b[96mПривет, мир!  ┌─┬─┐\x1b[0m\r\n".as_bytes());
+    host::feed(b"\x1b[4mUnderline\x1b[0m   \x1b[7m Reverse \x1b[0m   \x1b[1mBold\x1b[0m\r\n");
+    host::feed(b"\x1b[6;3HColor gradients: 256 / truecolor\r\n");
+    for n in 0..24 {
+        let r = 35 + n * 9;
+        let g = 75 + n * 5;
+        let b = 180 - n * 4;
+        host::feed(format!("\x1b[48;2;{r};{g};{b}m  ").as_bytes());
+    }
+    host::feed(b"\x1b[0m\r\n\r\n\x1b[90mScratch preview (no shell connected)\x1b[0m\r\n\x1b[1;92mnever@linux\x1b[0m:\x1b[94m~\x1b[0m$ ");
 }
 fn proof() {
     host::reset();
@@ -50,7 +61,7 @@ fn proof() {
     assert_eq!(host::cursor(), (1, 0));
     host::feed(b"\x1b[2K");
     assert!(host::row(1).iter().all(|b| *b == b' '));
-    host::feed(b"\x1b[2J");
+    host::feed(b"\x1b[2J\x1b[H");
     assert_eq!(host::cursor(), (0, 0));
     assert!(host::row(0).iter().all(|b| *b == b' '));
     host::feed(b"\x1b[9999999999;99H");
@@ -72,6 +83,39 @@ fn proof() {
     assert!(!host::at_bottom());
     assert_eq!(&host::row(0)[..13], b"preserve text");
     host::follow();
+    host::reset();
+    host::feed(b"\x1b[31;44;1mA\x1b[38;5;196;48;2;10;20;30mB\x1b[7mC\x1b[0mD");
+    assert_eq!(host::colors(host::attribute(0, 0)), (0xa40000, 0x1645aa));
+    assert_eq!(host::colors(host::attribute(0, 1)), (0xff0000, 0x0a141e));
+    assert_eq!(host::colors(host::attribute(0, 2)), (0x0a141e, 0xff0000));
+    assert_eq!(
+        host::colors(host::attribute(0, 3)),
+        (host::DEFAULT_FG, host::DEFAULT_BG)
+    );
+    assert_eq!(host::attribute(0, 1) & 1, 1);
+    host::feed(b"\x1b[?1049h\x1b[?25lALT");
+    assert_eq!(&host::row(0)[..3], b"ALT");
+    assert!(!host::cursor_visible());
+    host::feed(b"\x1b[?1049l");
+    assert_eq!(&host::row(0)[..4], b"ABCD");
+    assert!(host::cursor_visible());
+    host::feed(b"\x1b]52;c;not-printed\x07\x1bPnot-printed\x1b\\");
+    assert_eq!(&host::row(0)[..5], b"ABCD ");
+    host::feed(b"\x1b[?1h");
+    assert_eq!(key_bytes(0xff52, false, false), b"\x1bOA");
+    host::feed(b"\x1b[?1l\x1b[5;3H\x1b[6n");
+    assert_eq!(host::responses(), b"\x1b[5;3R");
+    host::reset();
+    for b in "Привет, мир! ┌─┐".bytes() {
+        host::feed(&[b]);
+    }
+    assert!(String::from_utf8(host::row(0))
+        .unwrap()
+        .starts_with("Привет, мир! ┌─┐"));
+    assert_eq!(key_bytes(0x6c1, false, false), "а".as_bytes());
+    assert_eq!(key_bytes(0x01000416, false, false), "Ж".as_bytes());
+    println!("TERMINAL_UTF8_PASS split Cyrillic, line drawing, Unicode and legacy keysyms");
+    println!("TERMINAL_COLORS_VT_PASS truecolor,256-color,inverse,alternate,private modes,DSR");
     println!("TERMINAL_RESIZE_SCROLLBACK_PASS");
     println!(
         "TERMINAL_ORIGINAL_ANSI_PASS tab,cursor,relative,attributes,save/restore,CR,erase,bounds"
@@ -82,8 +126,22 @@ fn mark(entries: &mut [Entry]) {
         match e {
             Entry::Popup { entries, .. } => mark(entries),
             Entry::Item {
-                command, enabled, ..
-            } => *enabled = matches!(command.as_str(), "FMNEW" | "FMEXIT" | "EMCLEAR"),
+                command,
+                enabled,
+                label,
+                ..
+            } => {
+                *enabled = matches!(
+                    command.as_str(),
+                    "FMNEW" | "FMEXIT" | "EMCLEAR" | "EMCOPY" | "EMPASTE" | "EMSELECTALL"
+                );
+                if command == "EMCOPY" {
+                    *label = "&Copy    Ctrl+Shift+C".into();
+                }
+                if command == "EMPASTE" {
+                    *label = "&Paste   Ctrl+Shift+V".into();
+                }
+            }
             _ => {}
         }
     }
@@ -95,49 +153,97 @@ struct Paint<'a> {
     gray: u32,
     black: u32,
     white: u32,
+    masks: (u32, u32, u32),
+    text_font: u32,
+    bold_font: u32,
+    unicode_font: bool,
+    ui_font: u32,
 }
 impl Paint<'_> {
+    fn rgb(&self, rgb: u32) -> u32 {
+        let scale = |c: u32, m: u32| {
+            if m == 0 {
+                0
+            } else {
+                let shift = m.trailing_zeros();
+                (((u64::from(c) * u64::from(m >> shift) + 127) / 255) as u32) << shift
+            }
+        };
+        scale(rgb >> 16, self.masks.0)
+            | scale((rgb >> 8) & 255, self.masks.1)
+            | scale(rgb & 255, self.masks.2)
+    }
+    fn glyphs(&self, x: i16, y: i16, chars: &[char], fg: u32, bg: u32, bold: bool) -> Res<()> {
+        let font = if bold { self.bold_font } else { self.text_font };
+        self.c.change_gc(
+            self.gc,
+            &ChangeGCAux::new().font(font).foreground(fg).background(bg),
+        )?;
+        if self.unicode_font {
+            use x11rb::protocol::xproto::Char2b;
+            let glyphs = chars
+                .iter()
+                .map(|&ch| {
+                    let code = if ch as u32 <= 0xffff {
+                        ch as u16
+                    } else {
+                        0x25a1
+                    };
+                    Char2b {
+                        byte1: (code >> 8) as u8,
+                        byte2: code as u8,
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.c.image_text16(self.w, self.gc, x, y, &glyphs)?;
+        } else {
+            let glyphs = chars
+                .iter()
+                .map(|&ch| if ch.is_ascii() { ch as u8 } else { b'?' })
+                .collect::<Vec<_>>();
+            self.c.image_text8(self.w, self.gc, x, y, &glyphs)?;
+        }
+        Ok(())
+    }
     fn fill(&self, r: Rect, pixel: u32) -> Res<()> {
         self.c
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(pixel))?
-            .check()?;
-        self.c
-            .poly_fill_rectangle(
-                self.w,
-                self.gc,
-                &[Rectangle {
-                    x: r.x,
-                    y: r.y,
-                    width: r.w,
-                    height: r.h,
-                }],
-            )?
-            .check()?;
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(pixel))?;
+        self.c.poly_fill_rectangle(
+            self.w,
+            self.gc,
+            &[Rectangle {
+                x: r.x,
+                y: r.y,
+                width: r.w,
+                height: r.h,
+            }],
+        )?;
         Ok(())
     }
     fn frame(&self, r: Rect) -> Res<()> {
         self.c
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(self.black))?
-            .check()?;
-        self.c
-            .poly_rectangle(
-                self.w,
-                self.gc,
-                &[Rectangle {
-                    x: r.x,
-                    y: r.y,
-                    width: r.w.saturating_sub(1),
-                    height: r.h.saturating_sub(1),
-                }],
-            )?
-            .check()?;
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(self.black))?;
+        self.c.poly_rectangle(
+            self.w,
+            self.gc,
+            &[Rectangle {
+                x: r.x,
+                y: r.y,
+                width: r.w.saturating_sub(1),
+                height: r.h.saturating_sub(1),
+            }],
+        )?;
         Ok(())
     }
     fn text(&self, x: i16, y: i16, b: &[u8], fg: u32, bg: u32) -> Res<()> {
-        self.c
-            .change_gc(self.gc, &ChangeGCAux::new().foreground(fg).background(bg))?
-            .check()?;
-        self.c.image_text8(self.w, self.gc, x, y, b)?.check()?;
+        self.c.change_gc(
+            self.gc,
+            &ChangeGCAux::new()
+                .font(self.ui_font)
+                .foreground(fg)
+                .background(bg),
+        )?;
+        self.c.image_text8(self.w, self.gc, x, y, b)?;
         Ok(())
     }
 }
@@ -147,7 +253,14 @@ fn grid(width: u16, height: u16) -> (usize, usize) {
         (width.saturating_sub(16) as usize / 6).clamp(1, 700),
     )
 }
-fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Res<()> {
+fn draw(
+    p: &Paint<'_>,
+    state: &State,
+    live: bool,
+    width: u16,
+    height: u16,
+    selection: Option<(usize, usize)>,
+) -> Res<()> {
     let (rows, cols) = host::dimensions();
     p.fill(
         Rect {
@@ -156,7 +269,7 @@ fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Re
             w: width,
             h: height,
         },
-        p.white,
+        p.rgb(host::DEFAULT_BG),
     )?;
     p.fill(
         Rect {
@@ -168,27 +281,45 @@ fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Re
         p.gray,
     )?;
     for r in 0..rows {
-        let row = host::row(r);
+        let row = host::characters(r);
+        let styles = host::styles(r);
         let y = 40 + r as i16 * 16;
         // Consecutive equal attributes form render runs. Text cells and
         // attributes are not reconstructed from a screenshot.
         let mut col = 0usize;
         while col < cols {
-            let a = host::attribute(r, col);
+            let is_selected =
+                |c| selection.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&(r * cols + c)));
+            let a = styles[col];
+            let selected = is_selected(col);
             let mut end = col + 1;
-            while end < cols && end - col < 250 && host::attribute(r, end) == a {
+            while end < cols && end - col < 250 && styles[end] == a && is_selected(end) == selected
+            {
                 end += 1;
             }
-            let (fg, bg) = if a & 2 != 0 {
-                (p.white, p.black)
+            let (fg, bg) = if selected {
+                (0xffffff, 0x000080)
             } else {
-                (p.black, p.white)
+                host::colors(a)
             };
-            p.text(8 + 6 * col as i16, y, &row[col..end], fg, bg)?;
+            let (fg, bg) = (p.rgb(fg), p.rgb(bg));
+            let x = 8 + 6 * col as i16;
+            p.fill(
+                Rect {
+                    x,
+                    y: y - 12,
+                    w: ((end - col) * 6) as u16,
+                    h: 16,
+                },
+                bg,
+            )?;
+            if row[col..end].iter().any(|&b| b != ' ') {
+                p.glyphs(x, y, &row[col..end], fg, bg, a & 1 != 0)?;
+            }
             if a & 8 != 0 {
                 p.fill(
                     Rect {
-                        x: 8 + 6 * col as i16,
+                        x,
                         y: y + 1,
                         w: ((end - col) * 6) as u16,
                         h: 1,
@@ -196,14 +327,14 @@ fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Re
                     fg,
                 )?;
             }
-            if a & 1 != 0 {
-                p.text(9 + 6 * col as i16, y, &row[col..end], fg, bg)?;
-            }
             col = end;
         }
     }
     let (r, c) = host::cursor();
-    if host::at_bottom() {
+    if host::at_bottom() && host::cursor_visible() {
+        let (_, bg) = host::colors(host::attribute(r, c));
+        let luma = 299 * ((bg >> 16) & 255) + 587 * ((bg >> 8) & 255) + 114 * (bg & 255);
+        let cursor_color = if luma >= 128_000 { 0x000000 } else { 0xffffff };
         p.fill(
             Rect {
                 x: 8 + c as i16 * 6,
@@ -211,7 +342,7 @@ fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Re
                 w: 6,
                 h: 2,
             },
-            p.black,
+            p.rgb(cursor_color),
         )?;
     }
     p.fill(
@@ -229,7 +360,7 @@ fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Re
         if !host::at_bottom() {
             b"Scrollback (wheel down to return)"
         } else if live {
-            b"Bash - local terminal"
+            b"Bash | Ctrl+Shift+C/V | Shift+PgUp/PgDn"
         } else {
             b"Scratch transcript; no connection or device access."
         },
@@ -253,6 +384,21 @@ fn draw(p: &Paint<'_>, state: &State, live: bool, width: u16, height: u16) -> Re
     Ok(())
 }
 
+fn keysym_char(k: u32) -> Option<char> {
+    match k {
+        0x01000000..=0x0110ffff => char::from_u32(k & 0x00ffffff),
+        0xa0..=0xff => char::from_u32(k),
+        0x6a3 => Some('ё'),
+        0x6b3 => Some('Ё'),
+        0x6c0..=0x6df => "юабцдефгхийклмнопярстужвьызшэщчъ"
+            .chars()
+            .nth((k - 0x6c0) as usize),
+        0x6e0..=0x6ff => "ЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ"
+            .chars()
+            .nth((k - 0x6e0) as usize),
+        _ => None,
+    }
+}
 fn key_bytes(k: u32, ctrl: bool, alt: bool) -> Vec<u8> {
     let mut result = if ctrl {
         match k {
@@ -267,24 +413,168 @@ fn key_bytes(k: u32, ctrl: bool, alt: bool) -> Vec<u8> {
             0xff0d | 0xff8d => vec![13],
             0xff08 => vec![127],
             0xff09 => vec![9],
-            0xff51 => b"\x1b[D".to_vec(),
-            0xff52 => b"\x1b[A".to_vec(),
-            0xff53 => b"\x1b[C".to_vec(),
-            0xff54 => b"\x1b[B".to_vec(),
+            0xff51 => {
+                if host::application_cursor() {
+                    b"\x1bOD".to_vec()
+                } else {
+                    b"\x1b[D".to_vec()
+                }
+            }
+            0xff52 => {
+                if host::application_cursor() {
+                    b"\x1bOA".to_vec()
+                } else {
+                    b"\x1b[A".to_vec()
+                }
+            }
+            0xff53 => {
+                if host::application_cursor() {
+                    b"\x1bOC".to_vec()
+                } else {
+                    b"\x1b[C".to_vec()
+                }
+            }
+            0xff54 => {
+                if host::application_cursor() {
+                    b"\x1bOB".to_vec()
+                } else {
+                    b"\x1b[B".to_vec()
+                }
+            }
             0xff50 => b"\x1b[H".to_vec(),
             0xff57 => b"\x1b[F".to_vec(),
             0xff63 => b"\x1b[2~".to_vec(),
             0xffff => b"\x1b[3~".to_vec(),
             0xff55 => b"\x1b[5~".to_vec(),
             0xff56 => b"\x1b[6~".to_vec(),
+            0xffbe..=0xffc1 => vec![27, b'O', b'P' + (k - 0xffbe) as u8],
+            0xffc2..=0xffc9 => format!(
+                "\x1b[{}~",
+                [15, 17, 18, 19, 20, 21, 23, 24][(k - 0xffc2) as usize]
+            )
+            .into_bytes(),
             32..=126 => vec![k as u8],
-            _ => vec![],
+            _ => keysym_char(k)
+                .map(|ch| ch.to_string().into_bytes())
+                .unwrap_or_default(),
         }
     };
     if alt && !result.is_empty() && result[0] != 27 {
         result.insert(0, 27);
     }
     result
+}
+fn cell_at(x: i16, y: i16, rows: usize, cols: usize) -> usize {
+    let r = (y.saturating_sub(28).max(0) as usize / 16).min(rows - 1);
+    let c = (x.saturating_sub(8).max(0) as usize / 6).min(cols - 1);
+    r * cols + c
+}
+struct Clipboard {
+    clipboard: u32,
+    utf8: u32,
+    targets: u32,
+    property: u32,
+}
+impl Clipboard {
+    fn new(c: &RustConnection, _w: u32) -> Res<Self> {
+        let atom = |name: &[u8]| -> Res<u32> { Ok(c.intern_atom(false, name)?.reply()?.atom) };
+        Ok(Self {
+            clipboard: atom(b"CLIPBOARD")?,
+            utf8: atom(b"UTF8_STRING")?,
+            targets: atom(b"TARGETS")?,
+            property: atom(b"_WINUI_TERMINAL_CLIPBOARD")?,
+        })
+    }
+    fn request(&self, c: &RustConnection, w: u32) -> Res<()> {
+        c.convert_selection(w, self.clipboard, self.utf8, self.property, 0u32)?
+            .check()?;
+        c.flush()?;
+        Ok(())
+    }
+    fn respond(
+        &self,
+        c: &RustConnection,
+        e: x11rb::protocol::xproto::SelectionRequestEvent,
+        text: &[u8],
+    ) -> Res<()> {
+        use x11rb::protocol::xproto::SelectionNotifyEvent;
+        let prop = if e.property == 0 {
+            e.target
+        } else {
+            e.property
+        };
+        let result = if e.target == self.targets {
+            c.change_property32(
+                PropMode::REPLACE,
+                e.requestor,
+                prop,
+                AtomEnum::ATOM,
+                &[self.targets, self.utf8, AtomEnum::STRING.into()],
+            )?
+            .check()
+            .is_ok()
+        } else if e.target == self.utf8 || e.target == u32::from(AtomEnum::STRING) {
+            c.change_property8(PropMode::REPLACE, e.requestor, prop, e.target, text)?
+                .check()
+                .is_ok()
+        } else {
+            false
+        };
+        c.send_event(
+            false,
+            e.requestor,
+            EventMask::NO_EVENT,
+            SelectionNotifyEvent {
+                response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: e.time,
+                requestor: e.requestor,
+                selection: e.selection,
+                target: e.target,
+                property: if result { prop } else { 0 },
+            },
+        )?;
+        c.flush()?;
+        Ok(())
+    }
+}
+fn copy_selection(
+    c: &RustConnection,
+    w: u32,
+    clipboard: &Clipboard,
+    selection: Option<(usize, usize)>,
+    text: &mut Vec<u8>,
+) -> Res<()> {
+    let Some((a, b)) = selection else {
+        return Ok(());
+    };
+    let start = a.min(b);
+    let end = a.max(b);
+    let (_, cols) = host::dimensions();
+    text.clear();
+    for r in start / cols..=end / cols {
+        let row = host::characters(r);
+        let first = if r == start / cols { start % cols } else { 0 };
+        let last = if r == end / cols {
+            end % cols + 1
+        } else {
+            cols
+        };
+        let bytes = &row[first..last];
+        let used = bytes.iter().rposition(|b| *b != ' ').map_or(0, |i| i + 1);
+        let line = bytes[..used].iter().collect::<String>();
+        if text.len() + line.len() + 1 > 16384 {
+            break;
+        }
+        text.extend_from_slice(line.as_bytes());
+        if r != end / cols {
+            text.push(b'\n');
+        }
+    }
+    c.set_selection_owner(w, clipboard.clipboard, 0u32)?
+        .check()?;
+    c.flush()?;
+    Ok(())
 }
 fn screen_text() -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -410,6 +700,8 @@ fn main() -> Res<()> {
             .event_mask(
                 EventMask::EXPOSURE
                     | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::BUTTON1_MOTION
                     | EventMask::KEY_PRESS
                     | EventMask::STRUCTURE_NOTIFY,
             ),
@@ -439,6 +731,28 @@ fn main() -> Res<()> {
     };
     let font = c.generate_id()?;
     c.open_font(font, b"fixed")?.check()?;
+    let text_font_id = c.generate_id()?;
+    let unicode_font = c
+        .open_font(
+            text_font_id,
+            b"-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso10646-1",
+        )?
+        .check()
+        .is_ok();
+    let text_font = if unicode_font { text_font_id } else { font };
+    let bold_font_id = c.generate_id()?;
+    let bold_font = if unicode_font
+        && c.open_font(
+            bold_font_id,
+            b"-misc-fixed-bold-r-semicondensed--13-120-75-75-c-60-iso10646-1",
+        )?
+        .check()
+        .is_ok()
+    {
+        bold_font_id
+    } else {
+        text_font
+    };
     c.create_gc(gc, w, &CreateGCAux::new().font(font))?
         .check()?;
     c.map_window(w)?.check()?;
@@ -449,6 +763,18 @@ fn main() -> Res<()> {
         gray,
         black: s.black_pixel,
         white: s.white_pixel,
+        ui_font: font,
+        text_font,
+        bold_font,
+        unicode_font,
+        masks: s
+            .allowed_depths
+            .iter()
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual_id == s.root_visual)
+            .map(|v| (v.red_mask, v.green_mask, v.blue_mask))
+            .filter(|(r, g, b)| *r != 0 && *g != 0 && *b != 0)
+            .ok_or("terminal requires a TrueColor X11 visual")?,
     };
     let (mut width, mut height) = (500, 440);
     let (mut rows, mut cols) = grid(width, height);
@@ -461,11 +787,16 @@ fn main() -> Res<()> {
         None
     };
     let mut output = pty::Output::default();
-    draw(&p, &state, live, width, height)?;
+    let mut selection = None;
+    let mut dragging = false;
+    let clipboard = Clipboard::new(&c, w)?;
+    let mut clipboard_text = Vec::new();
+    let mut paste_pending: Option<Instant> = None;
+    draw(&p, &state, live, width, height, selection)?;
     if smoke {
         assert_eq!(host::row(5)[2], b'C');
         host::feed(b"Test");
-        draw(&p, &state, false, width, height)?;
+        draw(&p, &state, false, width, height, selection)?;
         assert_eq!(c.get_geometry(w)?.reply()?.width, 500);
         println!("TERMINAL_ORIGINAL_X11_PASS");
         return Ok(());
@@ -475,6 +806,10 @@ fn main() -> Res<()> {
         if let Some(pty) = &mut shell {
             let (changed, ended) = pty.pump(&mut output)?;
             dirty |= changed;
+            if changed {
+                selection = None;
+                dragging = false;
+            }
             if ended {
                 break;
             }
@@ -487,6 +822,8 @@ fn main() -> Res<()> {
             dirty = true;
             match event {
                 Event::ConfigureNotify(e) if e.window == w => {
+                    selection = None;
+                    dragging = false;
                     width = e.width;
                     height = e.height;
                     let new = grid(width, height);
@@ -500,11 +837,19 @@ fn main() -> Res<()> {
                 }
                 Event::ButtonPress(e) if e.detail == 4 || e.detail == 5 => {
                     if !state.is_open() {
+                        selection = None;
                         host::scroll(if e.detail == 4 { 3 } else { -3 });
                     }
                 }
                 Event::ButtonPress(e) if e.detail == 1 => {
-                    if let Action::Command(id) = state.click(e.event_x, e.event_y) {
+                    if !state.is_open()
+                        && e.event_y >= 28
+                        && e.event_y < height.saturating_sub(20) as i16
+                    {
+                        let pos = cell_at(e.event_x, e.event_y, rows, cols);
+                        selection = Some((pos, pos));
+                        dragging = true;
+                    } else if let Action::Command(id) = state.click(e.event_x, e.event_y) {
                         match id.as_str() {
                             "FMEXIT" => break 'event_loop,
                             "FMNEW" => {
@@ -518,32 +863,112 @@ fn main() -> Res<()> {
                                     demo(rows, cols);
                                 }
                             }
-                            "EMCLEAR" => host::clear(),
+                            "EMCLEAR" => {
+                                host::clear();
+                                selection = None;
+                            }
+                            "EMSELECTALL" => selection = Some((0, rows * cols - 1)),
+                            "EMCOPY" => {
+                                copy_selection(&c, w, &clipboard, selection, &mut clipboard_text)?
+                            }
+                            "EMPASTE" => {
+                                paste_pending = Some(Instant::now());
+                                clipboard.request(&c, w)?;
+                            }
+
                             _ => {}
+                        }
+                    }
+                }
+                Event::MotionNotify(e) if dragging => {
+                    if let Some((start, _)) = selection {
+                        selection = Some((start, cell_at(e.event_x, e.event_y, rows, cols)));
+                    }
+                }
+                Event::ButtonRelease(e) if e.detail == 1 => dragging = false,
+                Event::SelectionRequest(e) if e.selection == clipboard.clipboard => {
+                    clipboard.respond(&c, e, &clipboard_text)?;
+                }
+                Event::SelectionClear(e) if e.selection == clipboard.clipboard => {
+                    clipboard_text.clear()
+                }
+                Event::SelectionNotify(e)
+                    if e.selection == clipboard.clipboard
+                        && paste_pending.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) =>
+                {
+                    paste_pending = None;
+                    if e.property == clipboard.property && e.target == clipboard.utf8 {
+                        let reply = c
+                            .get_property(true, w, e.property, AtomEnum::ANY, 0, 4096)?
+                            .reply()?;
+                        if reply.type_ == clipboard.utf8
+                            && reply.format == 8
+                            && reply.bytes_after == 0
+                        {
+                            // Strip control characters other than tab/newline; refuse oversized pastes.
+                            let bytes = reply
+                                .value
+                                .into_iter()
+                                .filter(|b| *b >= 32 && *b != 127 || matches!(*b, 9 | 10 | 13))
+                                .collect::<Vec<_>>();
+                            if let Some(pty) = &mut shell {
+                                host::follow();
+                                selection = None;
+                                if host::bracketed_paste() {
+                                    pty.send(b"\x1b[200~")?;
+                                }
+                                pty.send(&bytes)?;
+                                if host::bracketed_paste() {
+                                    pty.send(b"\x1b[201~")?;
+                                }
+                            }
                         }
                     }
                 }
                 Event::KeyPress(e) => {
                     use x11rb::protocol::xproto::KeyButMask;
                     let keys = c.get_keyboard_mapping(e.detail, 1)?.reply()?.keysyms;
-                    let base = keys.first().copied().unwrap_or(0);
+                    let group = (u16::from(e.state) >> 13) as usize & 3;
+                    let group = if keys.get(group * 2).is_some_and(|k| *k != 0) {
+                        group * 2
+                    } else {
+                        0
+                    };
+                    let base = keys.get(group).copied().unwrap_or(0);
                     let shift = e.state.contains(KeyButMask::SHIFT);
                     let caps = e.state.contains(KeyButMask::LOCK)
                         && (b'a' as u32..=b'z' as u32).contains(&base);
                     let k = keys
-                        .get(usize::from(shift ^ caps))
+                        .get(group + usize::from(shift ^ caps))
                         .copied()
                         .filter(|k| *k != 0)
                         .unwrap_or(base);
-                    if k == 0xff1b && state.is_open() {
+                    let ctrl = e.state.contains(KeyButMask::CONTROL);
+                    if shift && ctrl && matches!(k, 0x43 | 0x63) {
+                        copy_selection(&c, w, &clipboard, selection, &mut clipboard_text)?;
+                    } else if shift && ctrl && matches!(k, 0x56 | 0x76) {
+                        paste_pending = Some(Instant::now());
+                        clipboard.request(&c, w)?;
+                    } else if shift && matches!(k, 0xff55 | 0xff56) {
+                        selection = None;
+                        host::scroll(if k == 0xff55 {
+                            rows as isize
+                        } else {
+                            -(rows as isize)
+                        });
+                    } else if k == 0xff1b && state.is_open() {
                         state.close();
                     } else if let Some(pty) = &mut shell {
-                        host::follow();
-                        pty.send(&key_bytes(
+                        let bytes = key_bytes(
                             k,
                             e.state.contains(KeyButMask::CONTROL),
                             e.state.contains(KeyButMask::MOD1),
-                        ))?;
+                        );
+                        if !bytes.is_empty() {
+                            selection = None;
+                            host::follow();
+                            pty.send(&bytes)?;
+                        }
                     } else {
                         host::follow();
                         match k {
@@ -567,7 +992,7 @@ fn main() -> Res<()> {
             }
         }
         if dirty {
-            draw(&p, &state, live, width, height)?;
+            draw(&p, &state, live, width, height, selection)?;
             // Opt-in test instrumentation limited to isolated Xvfb testing.
             // A normal shell window never publishes its terminal contents.
             if let Some(atom) = test_atom {

@@ -29,10 +29,16 @@ def values(path):
 
 def process(pid, proc):
     try:
-        exe = (proc / "exe").readlink().name
         status = values(proc / "status")
+        comm = (proc / "comm").read_text().strip()
     except (OSError, ValueError):
         return None
+    try:
+        exe = (proc / "exe").readlink().name.removesuffix(" (deleted)")
+    except OSError:
+        # Restricted /proc entries and kernel threads still have a name/RSS.
+        # Do not silently omit other users' processes from the system overview.
+        exe = comm
     category = None
     if exe in PROGRAMS:
         category = "WinUI"
@@ -44,7 +50,7 @@ def process(pid, proc):
         try:
             args = (proc / "cmdline").read_bytes().split(b"\0", 3)
         except OSError:
-            return None
+            args = []
         if len(args) > 1 and args[1].endswith(b"/tools/run-session.py"):
             category = "WinUI"
             exe = "session supervisor (Python)"
@@ -56,9 +62,25 @@ def memory(row):
     try:
         rollup = values(row["path"] / "smaps_rollup")
         row["pss"] = rollup.get("Pss")
-        row["private"] = sum(rollup.get(k, 0) for k in ("Private_Clean", "Private_Dirty"))
+        row["private"] = (sum(rollup.get(k, 0) for k in ("Private_Clean", "Private_Dirty"))
+                          if "Private_Clean" in rollup or "Private_Dirty" in rollup else None)
     except (OSError, ValueError):
-        row["pss"] = row["private"] = None
+        # Some older kernels do not expose smaps_rollup. Sum individual
+        # mapping entries instead, without retaining the entire file.
+        totals = {}
+        try:
+            with (row["path"] / "smaps").open() as mappings:
+                for line in mappings:
+                    key, sep, rest = line.partition(":")
+                    if sep and key in ("Pss", "Private_Clean", "Private_Dirty"):
+                        fields = rest.split()
+                        if fields and fields[0].isdigit():
+                            totals[key] = totals.get(key, 0) + int(fields[0])
+            row["pss"] = totals.get("Pss")
+            row["private"] = (totals.get("Private_Clean", 0) + totals.get("Private_Dirty", 0)
+                              if "Private_Clean" in totals or "Private_Dirty" in totals else None)
+        except (OSError, ValueError):
+            row["pss"] = row["private"] = None
     return row
 
 
@@ -70,6 +92,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--children", action="store_true",
                     help="include descendants such as the shell launched by Terminal")
+    ap.add_argument("--system", action="store_true",
+                    help="show the largest other processes, kernel memory and cache")
     args = ap.parse_args()
     proc = Path("/proc")
     stats = values(proc / "meminfo")
@@ -94,6 +118,19 @@ def main():
                 if row["category"] is None:
                     row["category"] = "WinUI child"
     chosen = [memory(r) for r in rows.values() if r["category"]]
+    if args.system:
+        print("\nLinux memory breakdown (these fields overlap; do not add them):")
+        for field, label in (
+            ("MemFree", "Completely free"), ("MemAvailable", "Available for apps"),
+            ("Cached", "File cache"), ("Buffers", "Block buffers"),
+            ("SReclaimable", "Reclaimable slab"), ("SUnreclaim", "Unreclaimable slab"),
+            ("PageTables", "Page tables"), ("KernelStack", "Kernel stacks"),
+            ("Shmem", "Shared memory"), ("AnonPages", "Anonymous process pages"),
+        ):
+            if field in stats:
+                print(f"  {label:23} {mib(stats[field])} MiB")
+        if "SwapTotal" in stats and "SwapFree" in stats:
+            print(f"  {'Swap used':23} {mib(stats['SwapTotal'] - stats['SwapFree'])} MiB")
     print("\nProcess                             PID     RSS MiB  PSS MiB    Private MiB")
     for row in sorted(chosen,key=lambda r:(r["category"],-(r["rss"] or 0))):
         print(f'{row["exe"][:30]:30} {row["pid"]:7} {mib(row["rss"])} {mib(row["pss"])} {mib(row["private"])}')
@@ -104,6 +141,18 @@ def main():
         rss = sum(r["rss"] or 0 for r in group)
         pss = sum(r["pss"] for r in group) if group and all(r["pss"] is not None for r in group) else None
         print(f"{title:14} RSS {mib(rss)} MiB  PSS {mib(pss)} MiB")
+    if args.system:
+        # Other processes, including other users' visible processes, are not
+        # WinUI. Report PSS where readable, never substitute RSS for missing PSS.
+        others = [memory(r) for r in rows.values() if not r["category"] and r["rss"]]
+        measured = [r for r in others if r["pss"] is not None]
+        print("\nOther processes (largest RSS; not WinUI/X server):")
+        print("Process                             PID     RSS MiB  PSS MiB    Private MiB")
+        for row in sorted(others, key=lambda r: -(r["rss"] or 0))[:15]:
+            print(f'{row["exe"][:30]:30} {row["pid"]:7} {mib(row["rss"])} {mib(row["pss"])} {mib(row["private"])}')
+        print(f"Other readable process PSS: {mib(sum(r['pss'] for r in measured) if measured else None)} MiB"
+              f" ({len(measured)}/{len(others)} processes with RSS; lower bound).")
+        print("MemTotal minus MemAvailable is system-wide, not the sum of process PSS.")
     print("All matching processes visible to this account are included. "
           "Unavailable PSS is not estimated.")
 

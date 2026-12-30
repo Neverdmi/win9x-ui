@@ -84,8 +84,8 @@ mod linux {
             ok(unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, &size as *const Winsize) })?;
             let mut cmd = Command::new("/bin/bash");
             cmd.arg("-i")
-                .env("TERM", "vt100")
-                .env_remove("COLORTERM")
+                .env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor")
                 .stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
@@ -195,6 +195,10 @@ mod linux {
                     }
                 }
             }
+            let replies = super::super::host::responses();
+            if !replies.is_empty() {
+                self.send(&replies)?;
+            }
             let exited = self.child.try_wait()?.is_some();
             // Close when the shell exits even if a background job still holds the slave.
             Ok((changed, exited))
@@ -247,111 +251,12 @@ impl Shell {
     }
 }
 
-// Shell programs may emit arbitrary bytes. Present only the supported ANSI
-// subset to the bounded Rust terminal parser; ignore unsupported private
-// modes and string controls in their entirety, never treat them as input.
+// All control strings are parsed or discarded by the bounded VT state machine.
 #[derive(Default)]
-#[cfg(target_os = "linux")]
-enum State {
-    #[default]
-    Text,
-    Escape,
-    EscapeIntermediate,
-    Csi(Vec<u8>),
-    String,
-    StringEscape,
-    CsiDiscard,
-}
-#[derive(Default)]
-pub struct Output {
-    #[cfg(target_os = "linux")]
-    state: State,
-}
+pub struct Output;
 #[cfg(target_os = "linux")]
 impl Output {
     pub fn feed(&mut self, bytes: &[u8]) {
-        use State::*;
-        for &b in bytes {
-            let prev = std::mem::take(&mut self.state);
-            self.state = match prev {
-                Text => match b {
-                    27 => Escape,
-                    8 | 9 | 10 | 12 | 13 | 32..=126 => {
-                        super::host::feed(&[b]);
-                        Text
-                    }
-                    _ => Text,
-                },
-                Escape => match b {
-                    b'[' => Csi(Vec::new()),
-                    b']' | b'P' | b'^' | b'_' | b'X' => String,
-                    0x20..=0x2f => EscapeIntermediate,
-                    b'7' | b'8' | b'H' => {
-                        super::host::feed(&[27, b]);
-                        Text
-                    }
-                    b'D' => {
-                        super::host::feed(b"\n");
-                        Text
-                    }
-                    b'E' => {
-                        super::host::feed(b"\r\n");
-                        Text
-                    }
-                    27 => Escape,
-                    _ => Text,
-                },
-                EscapeIntermediate => {
-                    if b == 27 {
-                        Escape
-                    } else if (0x30..=0x7e).contains(&b) {
-                        Text
-                    } else {
-                        EscapeIntermediate
-                    }
-                }
-                Csi(mut seq) => {
-                    if b == 27 {
-                        Escape
-                    } else if (0x40..=0x7e).contains(&b) {
-                        // The terminal parser supports bounded numeric CSI.
-                        let good = seq.iter().all(|b| b.is_ascii_digit() || *b == b';')
-                            && seq.split(|b| *b == b';').all(|n| n.len() <= 3)
-                            && seq.iter().filter(|b| **b == b';').count() <= 8;
-                        if good && b"HfABCDJKmg".contains(&b) {
-                            let mut s = vec![27, b'['];
-                            s.extend(seq);
-                            s.push(b);
-                            super::host::feed(&s);
-                        }
-                        Text
-                    } else if (0x20..=0x3f).contains(&b) && seq.len() < 40 {
-                        seq.push(b);
-                        Csi(seq)
-                    } else {
-                        CsiDiscard
-                    }
-                }
-                CsiDiscard => {
-                    if b == 27 {
-                        Escape
-                    } else if (0x40..=0x7e).contains(&b) {
-                        Text
-                    } else {
-                        CsiDiscard
-                    }
-                }
-                String => match b {
-                    7 => Text,
-                    27 => StringEscape,
-                    _ => String,
-                },
-                StringEscape => match b {
-                    b'\\' | 7 => Text,
-                    27 => StringEscape,
-                    _ => String,
-                },
-            }
-        }
+        super::host::feed(bytes);
     }
 }

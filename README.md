@@ -89,7 +89,7 @@ See [Native X11 session runner](docs/native-x11-session.md) for details.
 - **Alt+Tab** switches windows (also restores minimized windows). Minimized windows also appear as classic clickable tiles at the bottom of the desktop.
 - **Alt+F4** requests cooperative close.
 - **Super+Up / Super+Down** maximize/restore or minimize.
-- **Super+Return** opens Terminal with a real local interactive Bash. Resizing changes the terminal grid and PTY geometry; scrollback retains previous lines.
+- **Super+Return** opens Terminal with a real local interactive Bash. Resizing changes the terminal grid and PTY geometry. The white terminal supports ANSI, 256 colors, RGB truecolor, UTF-8 Cyrillic, Vim's alternate screen, and bounded scrollback. Select text by dragging; **Ctrl+Shift+C/V** copy/paste, **Shift+PgUp/PgDn** or the wheel scroll history. Ctrl+C still interrupts the shell. See [Terminal](docs/terminal.md).
 - **Super+S** opens Settings.
 - **Super+E** opens File Manager; Ctrl+L enters an arbitrary accessible Linux directory.
 - **Ctrl+Shift+Esc** opens Task Manager.
@@ -105,8 +105,13 @@ The long-lived desktop supervisor is now Rust. To measure per-process memory
 without confusing it with Debian's total consumption (PSS where accessible):
 
 ```sh
-python3 tools/memory-report.py
+python3 tools/memory-report.py --system --children
 ```
+
+The report separates WinUI and Xorg from other Linux processes, kernel memory,
+file cache and swap. Compare the same screen resolution and open applications
+when measuring changes. RSS counts shared pages repeatedly; PSS may be
+unavailable for processes owned by another user. See [session memory](docs/session-memory.md) for matched before/after figures.
 
 ## Run original menu resource probe
 

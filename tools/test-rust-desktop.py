@@ -106,7 +106,10 @@ def main():
             x.XResizeWindow(d,w,*requested);x.XSync(d,0);time.sleep(.23)
             actual=geometry(w)
             assert all(m<=v<=h for m,v,h in zip(lo,actual,hi)),(label,requested,actual,lo,hi)
-            if inspect_pixels: assert nonblank(w,actual),(label,'blank client',actual)
+            if inspect_pixels:
+                # A slow client can clear the window before painting its new size.
+                # Require real non-blank pixels, with a bounded repaint deadline.
+                wait(lambda: nonblank(w,actual), (label,'blank client',actual), timeout=3)
             measured.append(actual)
         if fixed: assert all(v==lo for v in measured),(label,measured,lo)
         else: assert len(set(measured+[start]))>1,(label,'did not resize',start,measured)

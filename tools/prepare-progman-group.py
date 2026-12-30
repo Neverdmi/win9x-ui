@@ -42,7 +42,7 @@ def function(name):
 header = r'''
 #define int32_t __INT32_TYPE__
 #define uint32_t __UINT32_TYPE__
-#define NULL ((void*)0)
+#define NULL 0 /* valid null pointer constant and zero Win16 handle */
 #define NEAR
 #define FAR
 #define PASCAL

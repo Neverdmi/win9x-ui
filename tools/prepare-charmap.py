@@ -82,6 +82,13 @@ int charmap_dimension(int tag){
 }
 """
 c=out/"charmap-local.c";o=out/"charmap-local.o"
-c.write_bytes((header+"\n"+"\n\n".join(functions)+"\n"+wrapper).encode("latin-1"))
+# Explicit parentheses preserve the intentional assignments in conditions.
+local_functions = [
+    f.replace("if (hmem = GetEditText(hwndDlg))", "if ((hmem = GetEditText(hwndDlg)))")
+     .replace("if (hmemClip  = GlobalAlloc(0, lstrlen(lpstrText) + 1))",
+              "if ((hmemClip  = GlobalAlloc(0, lstrlen(lpstrText) + 1)))")
+    for f in functions
+]
+c.write_bytes((header+"\n"+"\n\n".join(local_functions)+"\n"+wrapper).encode("latin-1"))
 subprocess.run(["gcc","-std=gnu89","-Wall","-Wextra","-fno-strict-aliasing","-ffreestanding","-fPIC","-O2","-fno-stack-protector","-c",str(c),"-o",str(o)],check=True)
 for name,data in [("source",raw)]+[(f.split("(")[0],f.encode("latin-1")) for f in functions]+[("object",o.read_bytes())]:print(name,hashlib.sha256(data).hexdigest())

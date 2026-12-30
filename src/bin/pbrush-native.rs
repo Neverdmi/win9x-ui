@@ -1,7 +1,7 @@
 use std::{error::Error, path::PathBuf};
 use win31_linux::{
     model::{Action, Rect, State},
-    pbrush::{self, original, Bitmap, Editor, PaintResources, Point, ToolKind},
+    pbrush::{original, Bitmap, Editor, PaintResources, Point, ToolKind},
 };
 use x11rb::{
     connection::Connection,

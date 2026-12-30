@@ -46,9 +46,7 @@ extern "C" {
     static mut cBombLeft: i32;
     static mut cBoxVisit: i32;
     static mut cBoxVisitMac: i32;
-    static mut cBombStart: i32;
     static mut cSec: i32;
-    static mut fTimer: i32;
     static mut iButtonCur: i32;
     static mut xCur: i32;
     static mut yCur: i32;
@@ -242,10 +240,6 @@ impl Game {
         unsafe {
             DoTimer();
         }
-    }
-    #[cfg(test)]
-    fn has_bomb(&self, x: u16, y: u16) -> bool {
-        unsafe { rgBlk[y as usize * 32 + x as usize] as u8 & 0x80 != 0 }
     }
 }
 pub fn proof() -> Result<()> {

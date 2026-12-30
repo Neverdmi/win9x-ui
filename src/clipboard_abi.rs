@@ -8,7 +8,6 @@ use std::{
 };
 pub const AUTO: u16 = 0x400;
 pub const CLEAR: u16 = 0x401;
-pub const SAVE: u16 = 0x403;
 pub const TEXT: u16 = 1;
 pub const OEM: u16 = 7;
 pub const CUSTOM: u16 = 0xc001;

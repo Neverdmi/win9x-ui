@@ -26,7 +26,6 @@ enum Kind {
 }
 #[derive(Clone, Copy)]
 struct Ids {
-    label: u16,
     icon: u16,
     command: u16,
 }
@@ -35,7 +34,6 @@ impl Ids {
         let d = Defines::read(src.join("OLERC.H"))?;
         let get = |n: &str| -> R<u16> { d.resolve(n).ok_or_else(|| format!("missing {n}").into()) };
         Ok(Self {
-            label: get("IDD_LABEL")?,
             icon: get("IDD_ICONTEXT")?,
             command: get("IDD_COMMAND")?,
         })

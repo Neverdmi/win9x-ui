@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 REPO=Path(__file__).resolve().parents[1]
 # key, prepare suffix, source relative to the supplied win31 tree, feature,
@@ -53,7 +55,20 @@ def outside(path,source):
     return path
 def execute(args,env=None,plan=False):
     print(json.dumps(args,ensure_ascii=False),flush=True)
-    if not plan:subprocess.run(args,cwd=REPO,env=env,check=True)
+    if plan:return
+    if args[0]!="cargo":
+        subprocess.run(args,cwd=REPO,env=env,check=True);return
+    stop=threading.Event()
+    started=time.monotonic()
+    def heartbeat():
+        while not stop.wait(10):
+            print(f"Cargo still running ({int(time.monotonic()-started)}s)...",flush=True)
+    thread=threading.Thread(target=heartbeat,daemon=True)
+    thread.start()
+    try:subprocess.run(args,cwd=REPO,env=env,check=True)
+    finally:
+        stop.set()
+        thread.join()
 def file_hash(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()

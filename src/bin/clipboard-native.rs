@@ -82,7 +82,7 @@ fn model(base: &Menu) -> State {
                     "CBM_AUTO" => s.format_count > 0,
                     _ => false,
                 };
-                if command == "CBM_AUTO" && s.selected == host::AUTO {
+                if command == "CBM_AUTO" && s.checked == host::AUTO {
                     *label = format!("[x] {label}");
                 }
             }
@@ -90,7 +90,7 @@ fn model(base: &Menu) -> State {
         if index == 2 && s.format_count > 0 {
             for fmt in &s.items {
                 entries.push(Entry::Item {
-                    label: if s.selected == fmt.id {
+                    label: if s.checked == fmt.id {
                         format!("[x] {}", fmt.name)
                     } else {
                         fmt.name.clone()
@@ -129,7 +129,9 @@ fn proof(strings: BTreeMap<u16, String>) -> Res<()> {
     assert_eq!(host::snapshot().format_count, 0);
     assert_eq!(host::snapshot().enabled.get(&host::CLEAR), Some(&false));
     assert!(host::lines(300).is_empty());
-    println!("CLIPBOARD_ORIGINAL_HANDLER_PASS {:?}", host::snapshot());
+    let final_state = host::snapshot();
+    assert!(final_state.invalidations > 0);
+    println!("CLIPBOARD_ORIGINAL_HANDLER_PASS {:?}", final_state);
     Ok(())
 }
 struct Paint<'a> {

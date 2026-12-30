@@ -141,9 +141,6 @@ impl Host {
         self.len = len;
         self.sel = (start + n, start + n);
     }
-    fn text(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
     fn enabled(&self, id: u16) -> bool {
         if id == 1 {
             self.next_enabled

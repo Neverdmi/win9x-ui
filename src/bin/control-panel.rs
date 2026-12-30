@@ -75,8 +75,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("missing original icon")?;
         let icon = control_panel_resource::load_icon(p)?;
         println!(
-            "CPL_ORIGINAL_APPL child={} icon={} dimensions={}x{} name={}",
-            app.id.data, app.id.icon, icon.width, icon.height, app.name
+            "CPL_ORIGINAL_APPL child={} icon={} dimensions={}x{} name={} help={}",
+            app.id.data, app.id.icon, icon.width, icon.height, app.name, app.help_file
         );
         icons.push(icon);
     }

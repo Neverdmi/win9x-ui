@@ -53,6 +53,10 @@ for data in (text, (source/"CONTROL.H").read_text(encoding="latin-1"),
             defines[n]=v
 if missing:=set(needs)-defines.keys():
     raise ValueError("missing constants "+repr(missing))
+# Win16's array count is small; match the original signed int loop index.
+defines["NUM_APPLETS"] = "(int)(" + defines["NUM_APPLETS"] + ")"
+# The original K&R-era implicit int is explicit in the generated host C.
+local_handler = re.sub(r"\bstatic\s+iInitCount\b", "static int iInitCount", handler, count=1)
 # The non-SOUNDAPP source branch uses the final APP_NETWORK declaration.
 header = """
 #include <stdint.h>
@@ -91,7 +95,7 @@ extern char szSetupDir[],szNull[];
 """ + "\n".join(f"#define {n} {defines[n]}" for n in needs)
 cfile=out/"panel-local.c"
 obj=out/"panel-local.o"
-cfile.write_bytes((header+"\n"+help_decl+"\n"+applets+"\n"+handler+"\n").encode("latin-1"))
+cfile.write_bytes((header+"\n"+help_decl+"\n"+applets+"\n"+local_handler+"\n").encode("latin-1"))
 subprocess.run(["gcc","-std=gnu89","-Wall","-Wextra","-ffreestanding","-fPIC","-O2","-fno-stack-protector","-c",str(cfile),"-o",str(obj)],check=True)
 for n,d in [("source",raw),("CplApplet",handler.encode("latin-1")),("applets",applets.encode("latin-1")),("object",obj.read_bytes())]:
     print(n,hashlib.sha256(d).hexdigest())

@@ -146,6 +146,7 @@ fn case_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
     }
     Ok(p)
 }
+#[cfg(feature = "original-win16-frame")]
 fn xrgb(c: u32) -> u32 {
     ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255)
 }
@@ -157,6 +158,7 @@ pub struct FrameTheme {
     pub border_y: i32,
     pub sizing_count: i32, // original startup profile default is 3
     atlas: [Bitmap; 4],    // system menu, minimize, maximize, restore
+    #[cfg(feature = "original-win16-frame")]
     offsets: [i32; 4],
 }
 impl FrameTheme {
@@ -238,16 +240,21 @@ impl FrameTheme {
         if atlas[0].width % 2 != 0 || atlas.iter().any(|b| b.height != atlas[0].height) {
             return Err("unsupported caption glyph geometry".into());
         }
-        let mut offsets = [0; 4];
-        for i in 1..4 {
-            offsets[i] = offsets[i - 1] + atlas[i - 1].width as i32;
-        }
+        #[cfg(feature = "original-win16-frame")]
+        let offsets = {
+            let mut offsets = [0; 4];
+            for i in 1..4 {
+                offsets[i] = offsets[i - 1] + atlas[i - 1].width as i32;
+            }
+            offsets
+        };
         Ok(Self {
             colors,
             border_x,
             border_y,
             sizing_count: 3,
             atlas,
+            #[cfg(feature = "original-win16-frame")]
             offsets,
         })
     }

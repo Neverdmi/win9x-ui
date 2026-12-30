@@ -52,7 +52,9 @@ extern int IsWindowEnabled(HWND);
 extern int EndDialog(HWND,int);
 extern void PMHelp(HWND);
 '''+'\n'.join(f'#define {n} {defs[n]}' for n in needed)+'\n'
-out.joinpath('chooser-local.c').write_text(header+body+'\n',encoding='latin-1')
+# The Win16 callback must keep lParam in its ABI even though it is unused.
+local_body = body.replace('{', '{\n    (void)lParam;', 1)
+out.joinpath('chooser-local.c').write_text(header+local_body+'\n',encoding='latin-1')
 subprocess.run(['gcc','-std=gnu89','-Wall','-Wextra','-ffreestanding','-fno-stack-protector','-fPIC','-O2','-c',str(out/'chooser-local.c'),'-o',str(out/'chooser-local.o')],check=True)
 print('source sha256',hashlib.sha256(src).hexdigest())
 print('exact function sha256',hashlib.sha256(body.encode('latin-1')).hexdigest())

@@ -293,6 +293,9 @@ pub struct Edit {
 }
 impl Edit {
     pub fn key(&mut self, key: u32, ctrl: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if ctrl && (key == b'a' as u32 || key == b'A' as u32) {
             self.selected_all = true;
             return false;

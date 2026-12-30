@@ -70,13 +70,11 @@ static mut DIGITS: usize = 0;
 static mut SEMIS: usize = 0;
 extern "C" {
     fn putChar(ch: i32);
-    fn pCursHome();
     fn pCursRelative(dh: i32, dv: i32);
     fn pCR();
     fn pBackSpace();
     fn pTab();
     fn pSetTab();
-    fn pClearTab();
     fn pSaveCursorPos();
     fn pRestoreCursorPos();
     fn pNullState();

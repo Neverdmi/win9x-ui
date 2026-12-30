@@ -61,6 +61,8 @@ extern void GetBmpFromTopic(UINT,BMPDATA*);
 extern void RemoveObject(HFONT*);
 extern void doHint(UINT);
 """+"\n".join(f"#define {n} {defs[n]}" for n in needs)
-c=out/"tutor-local.c";o=out/"tutor-local.o";c.write_bytes((header+"\n"+"\n\n".join(fn)+"\n").encode("latin-1"))
+# Retain the callback ABI, explicitly consume its intentionally unused argument.
+local_fn = [f.replace("{", "{\n    (void)lParam;", 1) for f in fn]
+c=out/"tutor-local.c";o=out/"tutor-local.o";c.write_bytes((header+"\n"+"\n\n".join(local_fn)+"\n").encode("latin-1"))
 subprocess.run(["gcc","-std=gnu89","-Wall","-Wextra","-ffreestanding","-fPIC","-O2","-fno-stack-protector","-c",str(c),"-o",str(o)],check=True)
 for name,data in [("source",raw)]+[(f.split("(")[0],f.encode("latin-1"))for f in fn]+[("object",o.read_bytes())]:print(name,hashlib.sha256(data).hexdigest())
